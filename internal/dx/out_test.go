@@ -138,6 +138,35 @@ func TestStyleDataUsesSemanticToneColors(t *testing.T) {
 	assertUnknownTone(t, out)
 }
 
+func TestHyperlinkUsesProjectURL(t *testing.T) {
+	out := newColorTestOut(t)
+	link := dx.Hyperlink(out.Stdout(), "↗", "https://jqlang.org/")
+	if !strings.Contains(link, "\x1b]8;;https://jqlang.org/\x1b\\") {
+		t.Fatalf("missing project link: %q", link)
+	}
+	if !strings.HasSuffix(link, "\x1b]8;;\x1b\\") {
+		t.Fatalf("project link left open: %q", link)
+	}
+}
+
+func TestHyperlinkRejectsUnsafeTargets(t *testing.T) {
+	out := newColorTestOut(t)
+	targets := []string{"javascript:alert(1)", "https://", "https://user:pass@example.com", "https://example.com/\x1b]", "https://example.com/\n"}
+	for _, target := range targets {
+		if got := dx.Hyperlink(out.Stdout(), "↗", target); got != "↗" {
+			t.Fatalf("unsafe project URL %q emitted controls: %q", target, got)
+		}
+	}
+}
+
+func TestHyperlinkHonorsNoColor(t *testing.T) {
+	out := newColorTestOut(t)
+	t.Setenv("NO_COLOR", "1")
+	if got := dx.Hyperlink(out.Stdout(), "↗", "https://jqlang.org/"); got != "↗" {
+		t.Fatalf("NO_COLOR hyperlink = %q", got)
+	}
+}
+
 func TestIsTerminalRejectsNullDevice(t *testing.T) {
 	null, err := os.Open(os.DevNull)
 	if err != nil {

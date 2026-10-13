@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -325,7 +326,7 @@ func TestPrintPackageListJSON(t *testing.T) {
 		{Name: "ripgrep", Tool: core.ToolHomebrew, Version: "13.0"},
 	}
 	out := captureStdout(t, func() {
-		if err := printPackageList(packages, formatJSON); err != nil {
+		if err := printPackageList(packages, formatJSON, nil); err != nil {
 			t.Fatalf("printPackageList JSON failed: %v", err)
 		}
 	})
@@ -339,7 +340,7 @@ func TestPrintPackageListCSV(t *testing.T) {
 		{Name: "rip,grep", Tool: core.ToolHomebrew, Version: "13.0", UsageCount: 5},
 	}
 	out := captureStdout(t, func() {
-		if err := printPackageList(packages, formatCSV); err != nil {
+		if err := printPackageList(packages, formatCSV, nil); err != nil {
 			t.Fatalf("printPackageList CSV failed: %v", err)
 		}
 	})
@@ -358,7 +359,7 @@ func TestPrintPackageListCSVWriterError(t *testing.T) {
 
 	var err error
 	withReadOnlyStdout(t, func() {
-		err = printPackageList(packages, formatCSV)
+		err = printPackageList(packages, formatCSV, nil)
 	})
 	if err == nil {
 		t.Fatal("Expected CSV writer error")
@@ -430,6 +431,115 @@ func TestPackageBrowserQuitsCleanly(t *testing.T) {
 	hasBrowserOutput := hasTitle && hasQuitAction
 	if !hasBrowserOutput {
 		t.Fatalf("browser output = %q", output)
+	}
+}
+
+func TestBrowserShowsPackageFirstMetadata(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	pkg := browserDisplayPackage()
+	canUninstall := true
+	output := captureStderr(t, func() { printBrowserScreen([]*core.PackageInfo{pkg}, 0, "", canUninstall, nil) })
+	previous := -1
+	for _, header := range []string{"package", "uses", "last used", "required by", "description"} {
+		index := strings.Index(output, header)
+		if index <= previous {
+			t.Fatalf("column %q out of order: %q", header, output)
+		}
+		previous = index
+	}
+	badMainRow := !strings.Contains(output, "115094") || strings.Contains(output, "homebrew")
+	if badMainRow {
+		t.Fatalf("main row hides count or shows manager: %q", output)
+	}
+}
+
+func TestBrowserProjectLinkOnlyWrapsMarker(t *testing.T) {
+	t.Setenv("DIU_COLOR", "always")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+	pkg := browserDisplayPackage()
+	canUninstall := true
+	output := captureStderr(t, func() { printBrowserScreen([]*core.PackageInfo{pkg}, 0, "", canUninstall, nil) })
+	opening := "\x1b]8;;https://jqlang.org/\x1b\\"
+	linkIndex := strings.Index(output, opening)
+	descriptionIndex := strings.Index(output, "JSON processor")
+	missingContent := linkIndex < 0 || descriptionIndex < 0
+	linkWrapsDescription := linkIndex < descriptionIndex
+	invalidLink := missingContent || linkWrapsDescription
+	if invalidLink {
+		t.Fatalf("description is missing or inside the link: %q", output)
+	}
+	if !strings.Contains(output, "\x1b[38;2;255;105;180m[->]") {
+		t.Fatalf("missing hot pink project marker: %q", output)
+	}
+}
+
+func TestPackageRowsColorUsageByCount(t *testing.T) {
+	t.Setenv("DIU_COLOR", "always")
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+	for count, colored := range packageUsageColorCases() {
+		pkg := &core.PackageInfo{Name: "tool", UsageCount: count}
+		rows := packageRows([]*core.PackageInfo{pkg}, 0, nil, io.Discard)
+		if !strings.Contains(rows[0], colored) {
+			t.Fatalf("usage %d has the wrong color: %q", count, rows[0])
+		}
+	}
+}
+
+func packageUsageColorCases() map[int]string {
+	return map[int]string{
+		0:      "\x1b[2m   0\x1b[0m",
+		1:      "\x1b[33m   1\x1b[0m",
+		99:     "\x1b[33m  99\x1b[0m",
+		100:    "\x1b[32m 100\x1b[0m",
+		115094: "\x1b[32m115094\x1b[0m",
+	}
+}
+
+func browserDisplayPackage() *core.PackageInfo {
+	return &core.PackageInfo{
+		Name: "jq", Tool: core.ToolHomebrew, UsageCount: 115094,
+		Description: "JSON processor", Homepage: "https://jqlang.org/",
+		LastUsed: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC),
+	}
+}
+
+func TestBrowserFitsLongDescriptionsWithinEightyColumns(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	pkg := browserDisplayPackage()
+	pkg.Name = strings.Repeat("long", 10)
+	pkg.Description = strings.Repeat("description ", 30)
+	canUninstall := true
+	output := captureStderr(t, func() { printBrowserScreen([]*core.PackageInfo{pkg}, 0, "", canUninstall, nil) })
+	if !strings.Contains(output, "description ") {
+		t.Fatalf("description omitted: %q", output)
+	}
+	if !strings.Contains(output, "[->]") {
+		t.Fatalf("ASCII project marker was lost during truncation: %q", output)
+	}
+	for _, line := range strings.Split(output, "\n") {
+		if dx.VisibleWidth(line) > 80 {
+			t.Fatalf("browser line exceeds 80 columns: %q", line)
+		}
+	}
+}
+
+func TestManagePackagesShowsDependentsOutsideSearch(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	config := setupTestHomeConfig(t)
+	store := openTestStore(t, config)
+	updateTestPackage(t, store, &core.PackageInfo{Name: "runtime", Tool: core.ToolHomebrew})
+	updateTestPackage(t, store, &core.PackageInfo{Name: "consumer", Tool: core.ToolHomebrew, Dependencies: []string{"runtime"}})
+	closeTestStore(t, store)
+	cmd := manageCommandForTest(t, "--search", "runtime")
+	output := captureStdout(t, func() {
+		if err := managePackages(cmd, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(output, "consumer") {
+		t.Fatalf("dependent outside search disappeared: %q", output)
 	}
 }
 
@@ -718,15 +828,15 @@ func TestPrintPackageListNumbersFromOne(t *testing.T) {
 
 	var printErr error
 	output := captureStdout(t, func() {
-		printErr = printPackageList(packages, formatTable)
+		printErr = printPackageList(packages, formatTable, nil)
 	})
 	if printErr != nil {
 		t.Fatalf("printPackageList failed: %v", printErr)
 	}
 
 	lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
-	hasLines := len(lines) > 0
-	hasFirstNumber := hasLines && strings.HasPrefix(lines[0], "1 ")
+	hasLines := len(lines) > 1
+	hasFirstNumber := hasLines && strings.HasPrefix(lines[1], "1 ")
 	if !hasFirstNumber {
 		t.Fatalf("first package row = %q, want numbering from 1", output)
 	}
@@ -995,7 +1105,7 @@ func assertPackageDetailOutput(t *testing.T) {
 	t.Helper()
 
 	detailOutput := captureStderr(t, func() {
-		printPackageDetail(&core.PackageInfo{Name: "jq", Tool: core.ToolHomebrew, Version: "1.7", Path: "/tmp/jq"})
+		printPackageDetail(&core.PackageInfo{Name: "jq", Tool: core.ToolHomebrew, Version: "1.7", Path: "/tmp/jq"}, nil)
 	})
 	hasName := strings.Contains(detailOutput, "jq")
 	hasVersion := strings.Contains(detailOutput, "Version:")
@@ -1007,12 +1117,65 @@ func assertPackageDetailOutput(t *testing.T) {
 
 func TestPackageRowsPreserveFourDigitSelections(t *testing.T) {
 	packages := []*core.PackageInfo{{Name: "package-1000", Tool: core.ToolNPM}}
-	rows := packageRows(packages, 999)
+	rows := packageRows(packages, 999, nil, io.Discard)
 
 	hasOneRow := len(rows) == 1
 	hasSelection := hasOneRow && strings.HasPrefix(rows[0], "1000")
 	if !hasSelection {
 		t.Fatalf("packageRows() = %#v, want full selection number", rows)
+	}
+}
+
+func TestPackageDependentsScopesAndDeduplicates(t *testing.T) {
+	packages := []*core.PackageInfo{
+		{Name: "runtime", Tool: core.ToolHomebrew},
+		{Name: "runtime", Tool: core.ToolNPM},
+		{Name: "z-tool", Tool: core.ToolHomebrew, Dependencies: []string{"runtime", "runtime"}},
+		{Name: "a-tool", Tool: core.ToolHomebrew, Dependencies: []string{"runtime"}},
+		{Name: "node-tool", Tool: core.ToolNPM, Dependencies: []string{"runtime"}},
+		{Name: "app", Tool: homebrewCaskTool, Dependencies: []string{"homebrew/runtime"}},
+	}
+	dependents := packageDependents(packages)
+	if !slices.Equal(dependents["homebrew/runtime"], []string{"a-tool", "app", "z-tool"}) {
+		t.Fatalf("Homebrew dependents = %v", dependents["homebrew/runtime"])
+	}
+	if !slices.Equal(dependents["npm/runtime"], []string{"node-tool"}) {
+		t.Fatalf("npm dependents = %v", dependents["npm/runtime"])
+	}
+}
+
+func TestPackageDependentsIncludesOnlyDirectInstalledRelationships(t *testing.T) {
+	packages := []*core.PackageInfo{
+		{Name: "app", Tool: core.ToolHomebrew, Dependencies: []string{"library", "missing"}},
+		{Name: "library", Tool: core.ToolHomebrew, Dependencies: []string{"runtime"}},
+		{Name: "runtime", Tool: core.ToolHomebrew},
+	}
+	dependents := packageDependents(packages)
+	if !slices.Equal(dependents["homebrew/runtime"], []string{"library"}) {
+		t.Fatalf("runtime dependents = %v", dependents["homebrew/runtime"])
+	}
+	if _, exists := dependents["homebrew/missing"]; exists {
+		t.Fatal("relationship created for an untracked package")
+	}
+}
+
+func TestPackageDependentsResolvesQualifiedHomebrewTargets(t *testing.T) {
+	packages := []*core.PackageInfo{
+		{Name: "lib", Tool: core.ToolHomebrew},
+		{Name: "helper", Tool: homebrewCaskTool},
+		{Name: "npm-root", Tool: core.ToolNPM},
+		{Name: "app", Tool: homebrewCaskTool, Dependencies: []string{
+			"homebrew/vendor/tap/lib", "homebrew-cask/vendor/tap/helper", "npm/npm-root",
+		}},
+	}
+	dependents := packageDependents(packages)
+	for _, key := range []string{"homebrew/lib", "homebrew-cask/helper"} {
+		if !slices.Equal(dependents[key], []string{"app"}) {
+			t.Fatalf("qualified target %q has dependents %v", key, dependents[key])
+		}
+	}
+	if len(dependents["npm/npm-root"]) != 0 {
+		t.Fatal("unrelated manager accepted as Homebrew target")
 	}
 }
 
@@ -1146,7 +1309,7 @@ func assertBrowserScreenShowsUninstall(t *testing.T, pkg *core.PackageInfo) {
 
 	browserOutput := captureStderr(t, func() {
 		allowUninstall := true
-		printBrowserScreen([]*core.PackageInfo{pkg}, 0, "j", allowUninstall)
+		printBrowserScreen([]*core.PackageInfo{pkg}, 0, "j", allowUninstall, nil)
 	})
 	hasTitle := strings.Contains(browserOutput, "DIU Packages")
 	hasUninstallHelp := strings.Contains(browserOutput, "u uninstall")

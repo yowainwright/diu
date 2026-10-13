@@ -137,17 +137,40 @@ func tokenOverflows(tokenWidth, visible, width int) bool {
 }
 
 func appendANSIReset(result *strings.Builder, hasANSI bool) {
-	if hasANSI {
-		result.WriteString(ansiReset)
+	if !hasANSI {
+		return
 	}
+	hasHyperlink := strings.Contains(result.String(), "\x1b]8;")
+	if hasHyperlink {
+		result.WriteString("\x1b]8;;\x1b\\")
+	}
+	result.WriteString(ansiReset)
 }
 
 func nextToken(text string, index int) (int, int, bool) {
+	if end, ok := oscSequenceEnd(text, index); ok {
+		return end, 0, true
+	}
 	if end, ok := ansiSequenceEnd(text, index); ok {
 		return end, 0, true
 	}
 	r, size := utf8.DecodeRuneInString(text[index:])
 	return index + size, runeWidth(r), false
+}
+
+func oscSequenceEnd(text string, index int) (int, bool) {
+	if !strings.HasPrefix(text[index:], "\x1b]8;") {
+		return index, false
+	}
+	for cursor := index + 4; cursor < len(text); cursor++ {
+		if text[cursor] == '\a' {
+			return cursor + 1, true
+		}
+		if strings.HasPrefix(text[cursor:], "\x1b\\") {
+			return cursor + 2, true
+		}
+	}
+	return index, false
 }
 
 func runeWidth(r rune) int {

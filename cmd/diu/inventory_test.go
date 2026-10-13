@@ -128,6 +128,44 @@ func TestMergeExistingPackageMigratesLegacyGoUsage(t *testing.T) {
 	assertGoInventoryScopes(t)
 }
 
+func TestMergePackageDetailsPreservesKnownMetadata(t *testing.T) {
+	existing := &core.PackageInfo{
+		Description: "JSON processor", Homepage: "https://jqlang.org/",
+		Dependencies: []string{"oniguruma"},
+	}
+	pkg := &core.PackageInfo{}
+	mergePackageDetails(pkg, existing)
+	metadataLost := pkg.Description != "JSON processor" || pkg.Homepage != "https://jqlang.org/"
+	if metadataLost {
+		t.Fatalf("project metadata lost: %#v", pkg)
+	}
+	if !slices.Equal(pkg.Dependencies, []string{"oniguruma"}) {
+		t.Fatalf("dependencies lost: %v", pkg.Dependencies)
+	}
+	pkg.Dependencies[0] = "changed"
+	if existing.Dependencies[0] != "oniguruma" {
+		t.Fatal("merged dependencies alias previous inventory")
+	}
+}
+
+func TestMergePackageDetailsKeepsExplicitlyEmptyDependencies(t *testing.T) {
+	pkg := &core.PackageInfo{Dependencies: []string{}}
+	existing := &core.PackageInfo{Dependencies: []string{"removed"}}
+	mergePackageDetails(pkg, existing)
+	if len(pkg.Dependencies) != 0 {
+		t.Fatalf("removed dependency restored: %v", pkg.Dependencies)
+	}
+}
+
+func TestMergePackageDetailsDoesNotRestorePreviousVersionDependencies(t *testing.T) {
+	pkg := &core.PackageInfo{Version: "2.0"}
+	existing := &core.PackageInfo{Version: "1.0", Dependencies: []string{"removed"}}
+	mergePackageDetails(pkg, existing)
+	if pkg.Dependencies != nil {
+		t.Fatalf("previous version relationships restored: %v", pkg.Dependencies)
+	}
+}
+
 func TestMergeExistingPackageCombinesLegacyAndCurrentGoUsage(t *testing.T) {
 	legacyUse := time.Now().Add(-time.Hour)
 	currentUse := time.Now()

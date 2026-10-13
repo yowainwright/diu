@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/yowainwright/diu/internal/core"
 	"github.com/yowainwright/diu/internal/dx"
@@ -160,11 +162,11 @@ func checkPackages(cmd *command, args []string) error {
 		return runPackageBrowser(canUninstall)
 	}
 
-	packages, err := loadFilteredPackages(opts)
+	packages, dependents, err := loadFilteredPackages(opts)
 	if err != nil {
 		return err
 	}
-	return printPackageList(packages, opts.Format)
+	return printPackageList(packages, opts.Format, dependents)
 }
 
 func checkPackageOptions(cmd *command, args []string) packageListOptions {
@@ -197,7 +199,7 @@ func managePackages(cmd *command, args []string) error {
 }
 
 func printManagedPackageList(opts managePackageOpts) error {
-	packages, err := loadFilteredPackages(packageListOptions{
+	packages, dependents, err := loadFilteredPackages(packageListOptions{
 		Tool:   opts.tool,
 		Search: opts.search,
 		Limit:  defaultListLimit,
@@ -206,7 +208,7 @@ func printManagedPackageList(opts managePackageOpts) error {
 	if err != nil {
 		return err
 	}
-	return printPackageList(packages, formatTable)
+	return printPackageList(packages, formatTable, dependents)
 }
 
 type managePackageOpts struct {
@@ -260,23 +262,24 @@ func shouldUseInteractive(cmd *command, args []string) bool {
 	return !used
 }
 
-func loadFilteredPackages(opts packageListOptions) ([]*core.PackageInfo, error) {
+func loadFilteredPackages(opts packageListOptions) ([]*core.PackageInfo, map[string][]string, error) {
 	store, err := openStore()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer closeStore(store)
 
-	packages, err := packageListForTool(store, opts.Tool)
+	packages, err := packageListForTool(store, "")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	dependents := packageDependents(packages)
 	filtered, err := filterPackages(packages, opts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sortPackages(filtered)
-	return applyPackageLimit(filtered, opts.Limit), nil
+	return applyPackageLimit(filtered, opts.Limit), dependents, nil
 }
 
 func applyPackageLimit(packages []*core.PackageInfo, limit int) []*core.PackageInfo {
@@ -289,6 +292,63 @@ func applyPackageLimit(packages []*core.PackageInfo, limit int) []*core.PackageI
 	return packages[:limit]
 }
 
+func packageDependents(packages []*core.PackageInfo) map[string][]string {
+	installed := make(map[string]*core.PackageInfo, len(packages))
+	for _, pkg := range packages {
+		installed[pkg.Tool+"/"+pkg.Name] = pkg
+	}
+	dependents := make(map[string][]string)
+	for _, pkg := range packages {
+		addPackageDependents(installed, dependents, pkg)
+	}
+	for key, names := range dependents {
+		slices.Sort(names)
+		dependents[key] = slices.Compact(names)
+	}
+	return dependents
+}
+
+func addPackageDependents(installed map[string]*core.PackageInfo, dependents map[string][]string, pkg *core.PackageInfo) {
+	for _, name := range pkg.Dependencies {
+		key := packageDependencyKey(pkg.Tool, name, installed)
+		if key != "" {
+			dependents[key] = append(dependents[key], pkg.Name)
+		}
+	}
+}
+
+func packageDependencyKey(tool, name string, installed map[string]*core.PackageInfo) string {
+	tool, name = packageDependencyTarget(tool, name)
+	key := tool + "/" + name
+	if installed[key] != nil {
+		return key
+	}
+	isHomebrew := tool == core.ToolHomebrew || tool == homebrewCaskTool
+	if isHomebrew {
+		name = name[strings.LastIndex(name, "/")+1:]
+		key = tool + "/" + name
+		if installed[key] != nil {
+			return key
+		}
+	}
+	return ""
+}
+
+func packageDependencyTarget(tool, name string) (string, string) {
+	if tool != homebrewCaskTool {
+		return tool, name
+	}
+	targetTool, targetName, qualified := strings.Cut(name, "/")
+	if !qualified {
+		return tool, name
+	}
+	validTool := targetTool == core.ToolHomebrew || targetTool == homebrewCaskTool
+	if !validTool {
+		return "", ""
+	}
+	return targetTool, targetName
+}
+
 func filterPackages(packages []*core.PackageInfo, opts packageListOptions) ([]*core.PackageInfo, error) {
 	cutoff, err := unusedPackageCutoff(opts.Unused)
 	if err != nil {
@@ -296,6 +356,11 @@ func filterPackages(packages []*core.PackageInfo, opts packageListOptions) ([]*c
 	}
 	search := strings.ToLower(strings.TrimSpace(opts.Search))
 	filtered := helpers.Filter(packages, func(pkg *core.PackageInfo) bool {
+		tool := core.NormalizeToolName(opts.Tool)
+		wrongTool := tool != "" && pkg.Tool != tool
+		if wrongTool {
+			return false
+		}
 		if packageExcludedBySearch(pkg, search) {
 			return false
 		}
@@ -329,7 +394,7 @@ func packageUsedAfterCutoff(pkg *core.PackageInfo, cutoff time.Time) bool {
 	return !packageUnusedSince(pkg, cutoff)
 }
 
-func printPackageList(packages []*core.PackageInfo, format string) error {
+func printPackageList(packages []*core.PackageInfo, format string, dependents map[string][]string) error {
 	out := cliOutput()
 	switch format {
 	case formatJSON:
@@ -337,7 +402,7 @@ func printPackageList(packages []*core.PackageInfo, format string) error {
 	case formatCSV:
 		return printPackageCSV(out, packages)
 	case formatTable:
-		return printPackageTable(out, packages)
+		return printPackageTable(out, packages, dependents)
 	default:
 		return validateOutputFormat(format, formatTable, formatJSON, formatCSV)
 	}
@@ -377,17 +442,17 @@ func packageCSVRow(pkg *core.PackageInfo) []string {
 	}
 }
 
-func printPackageTable(out *dx.Out, packages []*core.PackageInfo) error {
+func printPackageTable(out *dx.Out, packages []*core.PackageInfo, dependents map[string][]string) error {
 	if len(packages) == 0 {
 		out.Println(out.StyleData(dx.Info, "No packages found"))
 		return nil
 	}
-	printPackageRows(packages, 0)
+	writePackageTable(out.Stdout(), packages, 0, dependents)
 	return nil
 }
 
 func runPackageBrowser(canUninstall bool) error {
-	packages, err := loadFilteredPackages(packageListOptions{})
+	packages, dependents, err := loadFilteredPackages(packageListOptions{})
 	if err != nil {
 		return err
 	}
@@ -396,6 +461,7 @@ func runPackageBrowser(canUninstall bool) error {
 	prompt := dx.NewPrompter(reader, out.Stderr())
 	browser := packageBrowser{
 		packages:     packages,
+		dependents:   dependents,
 		reader:       reader,
 		prompt:       prompt,
 		canUninstall: canUninstall,
@@ -405,6 +471,7 @@ func runPackageBrowser(canUninstall bool) error {
 
 type packageBrowser struct {
 	packages     []*core.PackageInfo
+	dependents   map[string][]string
 	reader       *bufio.Reader
 	prompt       *dx.Prompter
 	search       string
@@ -430,7 +497,7 @@ func (b *packageBrowser) runStep() (bool, error) {
 		return false, err
 	}
 	b.resetOffset(filtered)
-	printBrowserScreen(filtered, b.offset, b.search, b.canUninstall)
+	printBrowserScreen(filtered, b.offset, b.search, b.canUninstall, b.dependents)
 	input, err := b.prompt.Input("Action")
 	if err != nil {
 		return false, err
@@ -523,11 +590,12 @@ func selectedPackage(packages []*core.PackageInfo, offset int, selection string)
 }
 
 func (b *packageBrowser) reloadPackages() error {
-	packages, err := loadFilteredPackages(packageListOptions{})
+	packages, dependents, err := loadFilteredPackages(packageListOptions{})
 	if err != nil {
 		return err
 	}
 	b.packages = packages
+	b.dependents = dependents
 	return nil
 }
 
@@ -536,21 +604,21 @@ func (b *packageBrowser) showDetails(filtered []*core.PackageInfo, input string)
 	if !ok {
 		return
 	}
-	printPackageDetail(pkg)
+	printPackageDetail(pkg, b.dependents)
 }
 
-func printBrowserScreen(packages []*core.PackageInfo, offset int, search string, canUninstall bool) {
+func printBrowserScreen(packages []*core.PackageInfo, offset int, search string, canUninstall bool, dependents map[string][]string) {
 	out := cliOutput()
 	out.UILine()
-	out.UILine(out.UIStyle(dx.Accent, "DIU Packages"))
+	out.UILine(out.UIStyle(dx.Highlight, "DIU Packages"))
 	if search != "" {
 		out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Search:"), search)
 	}
-	printBrowserPackages(out, packages, offset)
+	printBrowserPackages(out, packages, offset, dependents)
 	printBrowserActions(out, canUninstall)
 }
 
-func printBrowserPackages(out *dx.Out, packages []*core.PackageInfo, offset int) {
+func printBrowserPackages(out *dx.Out, packages []*core.PackageInfo, offset int, dependents map[string][]string) {
 	if len(packages) == 0 {
 		out.UILine(out.UIStyle(dx.Info, "No packages found"))
 		return
@@ -559,57 +627,172 @@ func printBrowserPackages(out *dx.Out, packages []*core.PackageInfo, offset int)
 	if end > len(packages) {
 		end = len(packages)
 	}
-	for _, row := range packageRows(packages[offset:end], offset) {
-		out.UILine(row)
-	}
+	writePackageTable(out.Stderr(), packages[offset:end], offset, dependents)
 }
 
 func printBrowserActions(out *dx.Out, canUninstall bool) {
-	actions := "[number] details  / search  n next  p previous  q quit"
+	actions := []string{browserAction(out, "[number]", "details", dx.Accent)}
 	if canUninstall {
-		actions = "[number] details  u uninstall  / search  n next  p previous  q quit"
+		actions = append(actions, browserAction(out, "u", "uninstall", dx.Warning))
 	}
-	out.UILine(out.UIStyle(dx.Muted, actions))
+	for _, action := range [][2]string{{"/", "search"}, {"n", "next"}, {"p", "previous"}, {"q", "quit"}} {
+		actions = append(actions, browserAction(out, action[0], action[1], dx.Accent))
+	}
+	out.UILine()
+	out.UILine(strings.Join(actions, "  "))
 }
 
-func printPackageRows(packages []*core.PackageInfo, offset int) {
-	out := cliOutput()
-	for _, row := range packageRows(packages, offset) {
-		out.Println(row)
+func browserAction(out *dx.Out, key, label string, tone dx.Tone) string {
+	keyText := out.UIStyle(tone, key)
+	labelText := out.UIStyle(dx.Muted, label)
+	return fmt.Sprintf("%s %s", keyText, labelText)
+}
+
+func writePackageTable(writer io.Writer, packages []*core.PackageInfo, offset int, dependents map[string][]string) {
+	widths := packageColumnWidths(packages, offset, dependents)
+	usesHeader := fmt.Sprintf("%*s", widths[2], "uses")
+	header := dx.Row(widths, "", "package", usesHeader, "last used", "required by", "description")
+	_, _ = fmt.Fprintln(writer, dx.Paint(writer, dx.Muted, header))
+	for _, row := range packageRows(packages, offset, dependents, writer) {
+		_, _ = fmt.Fprintln(writer, row)
 	}
 }
 
-func packageRows(packages []*core.PackageInfo, offset int) []string {
+func packageRows(packages []*core.PackageInfo, offset int, dependents map[string][]string, writer io.Writer) []string {
 	rows := make([]string, 0, len(packages))
-	lastSelection := strconv.Itoa(offset + len(packages))
-	indexWidth := max(packageIndexColumnWidth, len(lastSelection))
-	widths := []int{indexWidth, packageToolColumnWidth, packageNameColumnWidth, 9, 10}
+	widths := packageColumnWidths(packages, offset, dependents)
 	for index, pkg := range packages {
-		row := dx.Row(widths,
-			strconv.Itoa(offset+index+1),
-			pkg.Tool,
-			pkg.Name,
-			fmt.Sprintf("%d uses", pkg.UsageCount),
-			formatLastUsed(pkg.LastUsed),
-		)
+		required := dependents[pkg.Tool+"/"+pkg.Name]
+		values := packageRowValues(pkg, offset+index+1, required)
+		values[5] = packageDescription(pkg, widths[5], writer)
+		row := styledPackageRow(writer, widths, values, pkg.UsageCount)
 		rows = append(rows, row)
 	}
 	return rows
 }
 
-func printPackageDetail(pkg *core.PackageInfo) {
+func packageColumnWidths(packages []*core.PackageInfo, offset int, dependents map[string][]string) []int {
+	lastSelection := strconv.Itoa(offset + len(packages))
+	widths := []int{max(3, len(lastSelection)), 7, 4, 10, 11, 11}
+	limits := []int{widths[0], 18, 20, 10, 16, 36}
+	for index, pkg := range packages {
+		required := dependents[pkg.Tool+"/"+pkg.Name]
+		values := packageRowValues(pkg, offset+index+1, required)
+		growPackageWidths(widths, limits, values)
+	}
+	return fitPackageWidths(widths)
+}
+
+func growPackageWidths(widths, limits []int, values []string) {
+	for column, value := range values {
+		width := min(limits[column], dx.VisibleWidth(value))
+		widths[column] = max(widths[column], width)
+	}
+}
+
+func fitPackageWidths(widths []int) []int {
+	total := 10
+	for _, width := range widths {
+		total += width
+	}
+	excess := max(0, total-80)
+	minimums := []int{3, 7, 4, 10, 11, 11}
+	for _, column := range []int{5, 4, 1} {
+		available := widths[column] - minimums[column]
+		shrink := min(excess, available)
+		widths[column] -= shrink
+		excess -= shrink
+	}
+	return widths
+}
+
+func packageRowValues(pkg *core.PackageInfo, selection int, required []string) []string {
+	name := packageText(pkg.Name)
+	uses := strconv.Itoa(pkg.UsageCount)
+	last := formatLastUsed(pkg.LastUsed)
+	requiredBy := packageNames(required)
+	description := packageText(pkg.Description)
+	if dx.HTTPURL(pkg.Homepage) != "" {
+		description += " " + packageProjectMarker
+	}
+	return []string{strconv.Itoa(selection), name, uses, last, requiredBy, description}
+}
+
+func styledPackageRow(writer io.Writer, widths []int, values []string, usageCount int) string {
+	usageTone := packageUsageTone(usageCount)
+	tones := []dx.Tone{dx.Muted, dx.Accent, usageTone, dx.Muted, dx.Highlight, dx.White}
+	cells := make([]string, len(values))
+	for column, value := range values {
+		value = dx.Truncate(value, widths[column])
+		if column == 2 {
+			value = fmt.Sprintf("%*s", widths[column], value)
+		} else {
+			value = dx.PadRight(value, widths[column])
+		}
+		cells[column] = dx.Paint(writer, tones[column], value)
+	}
+	return strings.TrimRight(strings.Join(cells, "  "), " ")
+}
+
+func packageUsageTone(uses int) dx.Tone {
+	if uses <= 0 {
+		return dx.Muted
+	}
+	if uses < 100 {
+		return dx.Warning
+	}
+	return dx.Success
+}
+
+func packageDescription(pkg *core.PackageInfo, width int, writer io.Writer) string {
+	description := packageText(pkg.Description)
+	homepage := dx.HTTPURL(pkg.Homepage)
+	if homepage == "" {
+		return dx.Truncate(description, width)
+	}
+	markerWidth := len(packageProjectMarker) + 1
+	description = dx.Truncate(description, width-markerWidth)
+	marker := dx.Hyperlink(writer, packageProjectMarker, homepage)
+	return fmt.Sprintf("%s %s", description, marker)
+}
+
+func printPackageDetail(pkg *core.PackageInfo, dependents map[string][]string) {
 	out := cliOutput()
 	out.UILine()
 	out.UILine(out.UIStyle(dx.Accent, pkg.Name))
 	out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Tool:"), pkg.Tool)
 	out.UIPrintf("%s %d\n", out.UIStyle(dx.Muted, "Used:"), pkg.UsageCount)
 	out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Last:"), formatLastUsed(pkg.LastUsed))
+	out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Description:"), packageText(pkg.Description))
+	out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Required by:"), packageNames(dependents[pkg.Tool+"/"+pkg.Name]))
+	out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Depends on:"), packageNames(pkg.Dependencies))
+	if homepage := dx.HTTPURL(pkg.Homepage); homepage != "" {
+		out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Project:"), homepage)
+	}
 	if pkg.Version != "" {
 		out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Version:"), pkg.Version)
 	}
 	if pkg.Path != "" {
 		out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Path:"), pkg.Path)
 	}
+}
+
+func packageNames(names []string) string {
+	return packageText(strings.Join(names, ", "))
+}
+
+func packageText(text string) string {
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, text)
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" {
+		return "—"
+	}
+	return text
 }
 
 func packageBySelection(packages []*core.PackageInfo, offset int, input string) (*core.PackageInfo, error) {
@@ -669,7 +852,7 @@ func validateNamedUninstall(shouldAssumeYes bool, shouldDryRun bool) error {
 }
 
 func findNamedPackage(name, tool string) (*core.PackageInfo, error) {
-	packages, err := loadFilteredPackages(packageListOptions{
+	packages, _, err := loadFilteredPackages(packageListOptions{
 		Tool:   tool,
 		Search: name,
 		Limit:  0,
@@ -803,9 +986,7 @@ const (
 	actionUninstall              = "u"
 	removeFilePlan               = "remove-file"
 	packageNameAllowedCharacters = "@._+-/"
-	packageIndexColumnWidth      = 3
-	packageToolColumnWidth       = 14
-	packageNameColumnWidth       = 34
+	packageProjectMarker         = "[->]"
 )
 
 func formatLastUsed(lastUsed time.Time) string {

@@ -17,11 +17,23 @@ func TestVisibleWidthHandlesUnicodeTerminalWidth(t *testing.T) {
 		{name: "wide", text: "漢字", want: 4},
 		{name: "combining", text: "e\u0301", want: 1},
 		{name: "ansi wide", text: "\x1b[36m漢\x1b[0m", want: 2},
+		{name: "hyperlink", text: "\x1b]8;;https://example.com/\x1b\\↗\x1b]8;;\x1b\\", want: 1},
 	}
 	for _, test := range tests {
 		if got := dx.VisibleWidth(test.text); got != test.want {
 			t.Fatalf("%s width = %d, want %d", test.name, got, test.want)
 		}
+	}
+}
+
+func TestTruncateClosesHyperlinks(t *testing.T) {
+	value := "\x1b]8;;https://example.com/\x1b\\abcdef\x1b]8;;\x1b\\"
+	truncated := dx.Truncate(value, 4)
+	if dx.VisibleWidth(truncated) != 4 {
+		t.Fatalf("hyperlink width = %d", dx.VisibleWidth(truncated))
+	}
+	if !strings.Contains(truncated, "abc.\x1b]8;;\x1b\\") {
+		t.Fatalf("truncated hyperlink left open: %q", truncated)
 	}
 }
 

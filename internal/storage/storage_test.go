@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,6 +20,13 @@ import (
 	"github.com/yowainwright/diu/internal/core"
 	"github.com/yowainwright/diu/internal/monitors"
 )
+
+type metadataScanCase struct {
+	current      core.PackageInfo
+	scanned      core.PackageInfo
+	want         core.PackageInfo
+	isConcurrent bool
+}
 
 func TestJSONStorage(t *testing.T) {
 	const storageFileName = "test.json"
@@ -565,6 +573,72 @@ func TestApplyPackageScanPreservesPackagesUpdatedDuringScan(t *testing.T) {
 	if _, err := store.GetPackage(core.ToolHomebrew, "new"); err != nil {
 		t.Fatalf("concurrent package was removed: %v", err)
 	}
+}
+
+func TestApplyPackageScanPreservesMetadata(t *testing.T) {
+	for name, fixture := range metadataScanCases() {
+		t.Run(name, func(t *testing.T) {
+			store := newTestStorage(t)
+			defer closeStorage(t, store)
+			updatePackage(t, store, &fixture.current)
+			startedAt := time.Now().Add(time.Hour)
+			if fixture.isConcurrent {
+				startedAt = time.Now().Add(-time.Hour)
+			}
+			err := store.ApplyPackageScan([]*core.PackageInfo{&fixture.scanned}, nil, startedAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertScannedMetadata(t, store, fixture.want)
+		})
+	}
+}
+
+func TestApplyPackageScanAcceptsFreshMetadataAfterUsage(t *testing.T) {
+	writers := map[string]func(*testing.T, *JSONStorage, time.Time){
+		"execution": recordMetadataPackageUsage, "package update": updateMetadataPackageUsage,
+		"legacy execution": recordLegacyMetadataPackageUsage,
+	}
+	for name, writeUsage := range writers {
+		t.Run(name, func(t *testing.T) {
+			store, fresh, usedAt := metadataUsageScanFixture(t, writeUsage)
+			assertScannedMetadata(t, store, fresh)
+			assertMetadataPackageUsage(t, store, usedAt)
+		})
+	}
+}
+
+func TestApplyPackageScanPreservesConcurrentMetadataWithUsage(t *testing.T) {
+	store := newTestStorage(t)
+	defer closeStorage(t, store)
+	stale := metadataPackage("Stale", []string{"old-lib"})
+	updatePackage(t, store, &stale)
+	startedAt := time.Now()
+	current := metadataPackage("Concurrent", []string{})
+	updatePackage(t, store, &current)
+	recordMetadataPackageUsage(t, store, startedAt)
+	if err := store.ApplyPackageScan([]*core.PackageInfo{&stale}, nil, startedAt); err != nil {
+		t.Fatal(err)
+	}
+	assertScannedMetadata(t, store, current)
+	assertMetadataPackageUsage(t, store, startedAt)
+}
+
+func TestApplyPackageScanPreservesConcurrentEmptyDependencies(t *testing.T) {
+	store := newTestStorage(t)
+	defer closeStorage(t, store)
+	original := metadataPackage("Current", nil)
+	updatePackage(t, store, &original)
+	startedAt := time.Now()
+	current := metadataPackage("Current", []string{})
+	updatePackage(t, store, &current)
+	recordMetadataPackageUsage(t, store, startedAt)
+	stale := metadataPackage("Current", []string{"stale-lib"})
+	if err := store.ApplyPackageScan([]*core.PackageInfo{&stale}, nil, startedAt); err != nil {
+		t.Fatal(err)
+	}
+	assertScannedMetadata(t, store, current)
+	assertMetadataPackageUsage(t, store, startedAt)
 }
 
 func TestApplyPackageScanPreservesConcurrentUsage(t *testing.T) {
@@ -1168,6 +1242,65 @@ func closeStorage(t *testing.T, store Storage) {
 	t.Helper()
 	if err := store.Close(); err != nil {
 		t.Fatalf("Failed to close storage: %v", err)
+	}
+}
+
+func metadataUsageScanFixture(t *testing.T, writeUsage func(*testing.T, *JSONStorage, time.Time)) (*JSONStorage, core.PackageInfo, time.Time) {
+	t.Helper()
+	store := newTestStorage(t)
+	t.Cleanup(func() { closeStorage(t, store) })
+	current := metadataPackage("Current", []string{"lib"})
+	updatePackage(t, store, &current)
+	startedAt := time.Now()
+	writeUsage(t, store, startedAt)
+	fresh := metadataPackage("Fresh", []string{})
+	if err := store.ApplyPackageScan([]*core.PackageInfo{&fresh}, nil, startedAt); err != nil {
+		t.Fatal(err)
+	}
+	return store, fresh, startedAt
+}
+
+func recordLegacyMetadataPackageUsage(t *testing.T, store *JSONStorage, usedAt time.Time) {
+	t.Helper()
+	packages := store.data.Packages[core.ToolHomebrew]
+	pkg := packages["jq"]
+	pkg.MetadataUpdatedAt = 0
+	packages["jq"] = pkg
+	if err := store.save(); err != nil {
+		t.Fatal(err)
+	}
+	recordMetadataPackageUsage(t, store, usedAt)
+}
+
+func recordMetadataPackageUsage(t *testing.T, store *JSONStorage, usedAt time.Time) {
+	t.Helper()
+	record := &core.ExecutionRecord{
+		ID: "metadata-use", Kind: core.ExecutionKindLaunchAttempt, Tool: core.ToolHomebrew,
+		Command: "jq", Timestamp: usedAt, PackagesAffected: []string{"jq"},
+	}
+	addExecution(t, store, record)
+}
+
+func updateMetadataPackageUsage(t *testing.T, store *JSONStorage, usedAt time.Time) {
+	t.Helper()
+	pkg, err := store.GetPackage(core.ToolHomebrew, "jq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg.UsageCount++
+	pkg.LastUsed = usedAt
+	updatePackage(t, store, pkg)
+}
+
+func assertMetadataPackageUsage(t *testing.T, store *JSONStorage, usedAt time.Time) {
+	t.Helper()
+	pkg, err := store.GetPackage(core.ToolHomebrew, "jq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	isCurrent := pkg.UsageCount == 1 && pkg.LastUsed.Equal(usedAt)
+	if !isCurrent {
+		t.Fatalf("concurrent usage lost: %#v", pkg)
 	}
 }
 
@@ -2879,5 +3012,51 @@ func assertStorageContents(t *testing.T, path string, expected []byte) {
 	}
 	if string(actual) != string(expected) {
 		t.Fatalf("storage changed after failed compaction")
+	}
+}
+
+func metadataScanCases() map[string]metadataScanCase {
+	known := metadataPackage("Current", []string{"lib"})
+	missing := metadataPackage("", nil)
+	fresh := metadataPackage("Fresh", []string{})
+	stale := metadataPackage("Stale", []string{"old-lib"})
+	upgraded := missing
+	upgraded.Version = "2"
+	wantUpgraded := upgraded
+	wantUpgraded.Description = known.Description
+	wantUpgraded.Homepage = known.Homepage
+	return map[string]metadataScanCase{
+		"incomplete scan":         {known, missing, known, false},
+		"concurrent enrichment":   {known, missing, known, true},
+		"concurrent stale values": {known, stale, known, true},
+		"concurrent removed deps": {fresh, stale, fresh, true},
+		"fresh metadata":          {known, fresh, fresh, false},
+		"changed version":         {known, upgraded, wantUpgraded, false},
+	}
+}
+
+func metadataPackage(description string, dependencies []string) core.PackageInfo {
+	homepage := ""
+	if description != "" {
+		homepage = "https://example.com/" + description
+	}
+	return core.PackageInfo{
+		Name: "jq", Tool: core.ToolHomebrew, Version: "1", Description: description,
+		Homepage: homepage, Dependencies: dependencies,
+	}
+}
+
+func assertScannedMetadata(t *testing.T, store *JSONStorage, want core.PackageInfo) {
+	t.Helper()
+	got, err := store.GetPackage(want.Tool, want.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameText := got.Description == want.Description && got.Homepage == want.Homepage
+	sameDependencies := slices.Equal(got.Dependencies, want.Dependencies)
+	samePresence := (got.Dependencies == nil) == (want.Dependencies == nil)
+	valid := sameText && sameDependencies && samePresence
+	if !valid {
+		t.Fatalf("metadata = %#v, want %#v", got, want)
 	}
 }

@@ -78,18 +78,21 @@ func (r *ExecutionRecord) UnmarshalJSON(data []byte) error {
 }
 
 type PackageInfo struct {
-	Name         string    `json:"name"`
-	Version      string    `json:"version"`
-	Tool         string    `json:"tool"`
-	InstallDate  time.Time `json:"install_date"`
-	LastUsed     time.Time `json:"last_used"`
-	UsageCount   int       `json:"usage_count"`
-	Path         string    `json:"path,omitempty"`
-	Fingerprint  string    `json:"fingerprint,omitempty"`
-	SizeBytes    int64     `json:"size_bytes,omitempty"`
-	ModifiedAt   int64     `json:"modified_at_unix_nano,omitempty"`
-	UpdatedAt    int64     `json:"updated_at_unix_nano,omitempty"`
-	Dependencies []string  `json:"dependencies,omitempty"`
+	Name              string    `json:"name"`
+	Description       string    `json:"description,omitempty"`
+	Homepage          string    `json:"homepage,omitempty"`
+	Version           string    `json:"version"`
+	Tool              string    `json:"tool"`
+	InstallDate       time.Time `json:"install_date"`
+	LastUsed          time.Time `json:"last_used"`
+	UsageCount        int       `json:"usage_count"`
+	Path              string    `json:"path,omitempty"`
+	Fingerprint       string    `json:"fingerprint,omitempty"`
+	SizeBytes         int64     `json:"size_bytes,omitempty"`
+	ModifiedAt        int64     `json:"modified_at_unix_nano,omitempty"`
+	UpdatedAt         int64     `json:"updated_at_unix_nano,omitempty"`
+	MetadataUpdatedAt int64     `json:"metadata_updated_at_unix_nano,omitempty"`
+	Dependencies      []string  `json:"dependencies"`
 }
 
 type StorageData struct {

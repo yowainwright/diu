@@ -60,3 +60,5 @@ dist/
 build/
 tmp
 .idea
+
+output
