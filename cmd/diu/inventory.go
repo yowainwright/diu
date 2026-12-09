@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/yowainwright/diu/internal/core"
@@ -321,6 +322,22 @@ func mergePackageDetails(pkg, existing *core.PackageInfo) {
 	}
 	if pkg.Path == "" {
 		pkg.Path = existing.Path
+	}
+	mergePackageMetadata(pkg, existing)
+}
+
+func mergePackageMetadata(pkg, existing *core.PackageInfo) {
+	if pkg.Description == "" {
+		pkg.Description = existing.Description
+	}
+	if pkg.Homepage == "" {
+		pkg.Homepage = existing.Homepage
+	}
+	missingDependencies := pkg.Dependencies == nil
+	sameVersion := pkg.Version == existing.Version
+	preserveDependencies := missingDependencies && sameVersion
+	if preserveDependencies {
+		pkg.Dependencies = slices.Clone(existing.Dependencies)
 	}
 }
 

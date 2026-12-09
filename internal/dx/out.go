@@ -3,9 +3,11 @@ package dx
 import (
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 type Tone uint8
@@ -18,6 +20,9 @@ const (
 	Error
 	Info
 	Muted
+	Highlight
+	Link
+	White
 )
 
 type Out struct {
@@ -106,6 +111,37 @@ func (o *Out) CanPrompt() bool {
 	return IsTerminal(o.stdin) && IsTerminal(o.stderr)
 }
 
+func Hyperlink(w io.Writer, label, target string) string {
+	target = HTTPURL(target)
+	if target == "" {
+		return label
+	}
+	if !colorEnabled(w) {
+		return label
+	}
+	styled := Paint(w, Link, label)
+	return fmt.Sprintf("\x1b]8;;%s\x1b\\%s\x1b]8;;\x1b\\", target, styled)
+}
+
+func HTTPURL(target string) string {
+	hasControls := strings.IndexFunc(target, unicode.IsControl) >= 0
+	if hasControls {
+		return ""
+	}
+	parsed, err := url.Parse(target)
+	if err != nil {
+		return ""
+	}
+	isWebScheme := parsed.Scheme == "https" || parsed.Scheme == "http"
+	hasHost := parsed.Hostname() != ""
+	hasCredentials := parsed.User != nil
+	valid := isWebScheme && hasHost && !hasCredentials
+	if !valid {
+		return ""
+	}
+	return parsed.String()
+}
+
 func Paint(w io.Writer, tone Tone, text string) string {
 	plainTone := tone == Plain
 	useColor := colorEnabled(w)
@@ -188,6 +224,19 @@ func toneCode(tone Tone) string {
 		return "36"
 	case Muted:
 		return "2"
+	default:
+		return accentToneCode(tone)
+	}
+}
+
+func accentToneCode(tone Tone) string {
+	switch tone {
+	case Highlight:
+		return "38;5;183"
+	case Link:
+		return "38;2;255;105;180"
+	case White:
+		return "97"
 	default:
 		return ""
 	}

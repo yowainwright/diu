@@ -306,13 +306,20 @@ func TestPlistStringEscapesXML(t *testing.T) {
 }
 
 func TestInventoryScanCancellationStopsChildProcesses(t *testing.T) {
+	for name, startup := range map[string]string{"immediate": "", "slow startup": "/bin/sleep 1.1\n"} {
+		t.Run(name, func(t *testing.T) { checkInventoryScanCancellation(t, startup) })
+	}
+}
+
+func checkInventoryScanCancellation(t *testing.T, startup string) {
+	t.Helper()
 	dir := t.TempDir()
 	marker, ready, release := inventoryCancellationPaths(dir)
-	script := writeInventoryCancellationScript(t, dir)
-	ctx, cancel := context.WithCancel(context.Background())
+	script := writeInventoryCancellationScript(t, dir, startup)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	scanDone := startInventoryCancellationScan(ctx, script, marker, ready, release)
-	waitForFile(t, ready, time.Second)
+	waitForInventoryReady(t, ctx, ready, scanDone)
 	cancel()
 	assertInventoryCancellation(t, scanDone, marker, release)
 }
@@ -321,10 +328,10 @@ func inventoryCancellationPaths(dir string) (string, string, string) {
 	return filepath.Join(dir, "escaped"), filepath.Join(dir, "ready"), filepath.Join(dir, "release")
 }
 
-func writeInventoryCancellationScript(t *testing.T, dir string) string {
+func writeInventoryCancellationScript(t *testing.T, dir, startup string) string {
 	t.Helper()
 	script := filepath.Join(dir, "scan")
-	child := `echo ready > "$DIU_SCAN_READY"
+	child := startup + `echo ready > "$DIU_SCAN_READY"
 while [ ! -e "$DIU_SCAN_RELEASE" ]; do sleep 0.001; done
 echo escaped > "$DIU_SCAN_MARKER"`
 	writeExecutableForTest(t, script, "#!/bin/sh\n(\n"+child+"\n) &\nwait\n")
@@ -350,16 +357,22 @@ func assertInventoryCancellation(t *testing.T, scanDone <-chan error, marker, re
 	assertFileMissing(t, marker)
 }
 
-func waitForFile(t *testing.T, path string, timeout time.Duration) {
+func waitForInventoryReady(t *testing.T, ctx context.Context, path string, scanDone <-chan error) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(path); err == nil {
-			return
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for scan readiness: %v", ctx.Err())
+		case err := <-scanDone:
+			t.Fatalf("scan exited before readiness: %v", err)
+		case <-ticker.C:
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
 		}
-		time.Sleep(time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %q", path)
 }
 
 func TestDaemonStatusNotRunning(t *testing.T) {

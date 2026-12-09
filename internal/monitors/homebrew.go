@@ -13,6 +13,16 @@ import (
 	"github.com/yowainwright/diu/internal/helpers"
 )
 
+type homebrewRuntimeDependency struct {
+	FullName         string `json:"full_name"`
+	DeclaredDirectly *bool  `json:"declared_directly"`
+}
+
+type homebrewCaskDependencies struct {
+	Formula []string `json:"formula"`
+	Cask    []string `json:"cask"`
+}
+
 const (
 	homebrewCommandName = "brew"
 
@@ -173,11 +183,45 @@ func (m *HomebrewMonitor) extractPackagesFromArgs(args []string) []string {
 
 //nolint:legibility // Monitor interface requires this method name.
 func (m *HomebrewMonitor) GetInstalledPackages() ([]*core.PackageInfo, error) {
+	packages, err := m.installedPackageLists()
+	if err != nil {
+		return nil, err
+	}
+	installed, err := m.installedInfo()
+	if err != nil {
+		return packages, nil
+	}
+	metadata := append(installed.formulaPackages(), installed.caskPackages()...)
+	enrichHomebrewPackages(packages, metadata)
+	return packages, nil
+}
+
+func enrichHomebrewPackages(packages, metadata []*core.PackageInfo) {
+	byKey := make(map[string]*core.PackageInfo, len(metadata))
+	for _, pkg := range metadata {
+		byKey[pkg.Tool+"/"+pkg.Name] = pkg
+	}
+	for _, pkg := range packages {
+		detail := byKey[pkg.Tool+"/"+pkg.Name]
+		if detail == nil {
+			continue
+		}
+		pkg.Description = detail.Description
+		pkg.Homepage = detail.Homepage
+		if pkg.Version == detail.Version {
+			pkg.InstallDate = detail.InstallDate
+			pkg.Dependencies = detail.Dependencies
+		}
+	}
+}
+
+func (m *HomebrewMonitor) installedPackageLists() ([]*core.PackageInfo, error) {
 	packages, err := m.formulae()
 	if err != nil {
 		return nil, err
 	}
-	if m.config.Tools.Homebrew.ShouldTrackCasks {
+	homebrew := m.config.Tools.Homebrew
+	if homebrew.ShouldTrackCasks {
 		casks, err := m.casks()
 		if err != nil {
 			return nil, err
@@ -189,28 +233,12 @@ func (m *HomebrewMonitor) GetInstalledPackages() ([]*core.PackageInfo, error) {
 
 func (m *HomebrewMonitor) formulae() ([]*core.PackageInfo, error) {
 	cmd := exec.Command(homebrewCommandName, homebrewListCmd, homebrewFormulaArg, homebrewVersions)
-	packages, err := m.listPackages(cmd, core.ToolHomebrew)
-	if err == nil {
-		return packages, nil
-	}
-	installed, err := m.installedInfo()
-	if err != nil {
-		return nil, err
-	}
-	return installed.formulaPackages(), nil
+	return m.listPackages(cmd, core.ToolHomebrew)
 }
 
 func (m *HomebrewMonitor) casks() ([]*core.PackageInfo, error) {
 	cmd := exec.Command(homebrewCommandName, homebrewListCmd, homebrewCaskArg, homebrewVersions)
-	packages, err := m.listPackages(cmd, homebrewCaskTool)
-	if err == nil {
-		return packages, nil
-	}
-	installed, err := m.installedInfo()
-	if err != nil {
-		return nil, err
-	}
-	return installed.caskPackages(), nil
+	return m.listPackages(cmd, homebrewCaskTool)
 }
 
 func (m *HomebrewMonitor) listPackages(cmd *exec.Cmd, tool string) ([]*core.PackageInfo, error) {
@@ -245,19 +273,26 @@ type homebrewInstalledInfo struct {
 }
 
 type homebrewFormula struct {
-	Name      string                 `json:"name"`
-	Installed []homebrewInstallation `json:"installed"`
+	Name        string                 `json:"name"`
+	Description string                 `json:"desc"`
+	Homepage    string                 `json:"homepage"`
+	Installed   []homebrewInstallation `json:"installed"`
 }
 
 type homebrewInstallation struct {
-	Version string `json:"version"`
-	Time    int64  `json:"time"`
+	Version             string                      `json:"version"`
+	Time                int64                       `json:"time"`
+	RuntimeDependencies []homebrewRuntimeDependency `json:"runtime_dependencies"`
 }
 
 type homebrewCask struct {
-	Token         string `json:"token"`
-	Version       string `json:"version"`
-	InstalledTime int64  `json:"installed_time"`
+	Token         string                    `json:"token"`
+	Version       string                    `json:"version"`
+	Installed     string                    `json:"installed"`
+	Description   string                    `json:"desc"`
+	Homepage      string                    `json:"homepage"`
+	InstalledTime int64                     `json:"installed_time"`
+	DependsOn     *homebrewCaskDependencies `json:"depends_on"`
 }
 
 func (m *HomebrewMonitor) installedInfo() (*homebrewInstalledInfo, error) {
@@ -279,24 +314,44 @@ func (m *HomebrewMonitor) installedInfo() (*homebrewInstalledInfo, error) {
 }
 
 func (i *homebrewInstalledInfo) formulaPackages() []*core.PackageInfo {
-	var packages []*core.PackageInfo
-	for _, formula := range i.Formulae {
-		var version string
-		var installDate time.Time
-		installed, exists := latestHomebrewInstallation(formula.Installed)
-		if exists {
-			version = installed.Version
-			installDate = time.Unix(installed.Time, 0)
-		}
-		pkg := &core.PackageInfo{
-			Name:        formula.Name,
-			Version:     version,
-			Tool:        core.ToolHomebrew,
-			InstallDate: installDate,
-		}
-		packages = append(packages, pkg)
+	return helpers.Map(i.Formulae, func(formula homebrewFormula) *core.PackageInfo {
+		return formula.packageInfo()
+	})
+}
+
+func (f homebrewFormula) packageInfo() *core.PackageInfo {
+	pkg := &core.PackageInfo{
+		Name: f.Name, Tool: core.ToolHomebrew,
+		Description: f.Description, Homepage: f.Homepage,
 	}
-	return packages
+	installed, exists := latestHomebrewInstallation(f.Installed)
+	if exists {
+		pkg.Version = installed.Version
+		pkg.InstallDate = time.Unix(installed.Time, 0)
+		pkg.Dependencies = installed.dependencies()
+	}
+	return pkg
+}
+
+func (i homebrewInstallation) dependencies() []string {
+	if i.RuntimeDependencies == nil {
+		return nil
+	}
+	names := make([]string, 0, len(i.RuntimeDependencies))
+	for _, dependency := range i.RuntimeDependencies {
+		if dependency.isDirect() {
+			names = append(names, dependency.FullName)
+		}
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+func (d homebrewRuntimeDependency) isDirect() bool {
+	if d.DeclaredDirectly == nil {
+		return false
+	}
+	return *d.DeclaredDirectly
 }
 
 func latestHomebrewInstallation(installed []homebrewInstallation) (homebrewInstallation, bool) {
@@ -313,18 +368,45 @@ func latestHomebrewInstallation(installed []homebrewInstallation) (homebrewInsta
 }
 
 func (i *homebrewInstalledInfo) caskPackages() []*core.PackageInfo {
-	var packages []*core.PackageInfo
-	for _, cask := range i.Casks {
-		installDate := time.Time{}
-		if cask.InstalledTime > 0 {
-			installDate = time.Unix(cask.InstalledTime, 0)
-		}
-		packages = append(packages, &core.PackageInfo{
-			Name:        cask.Token,
-			Version:     cask.Version,
-			Tool:        homebrewCaskTool,
-			InstallDate: installDate,
-		})
+	return helpers.Map(i.Casks, func(cask homebrewCask) *core.PackageInfo {
+		return cask.packageInfo()
+	})
+}
+
+func (c homebrewCask) packageInfo() *core.PackageInfo {
+	pkg := &core.PackageInfo{
+		Name: c.Token, Version: c.Version, Tool: homebrewCaskTool,
+		Description: c.Description, Homepage: c.Homepage,
+		Dependencies: c.dependencies(),
 	}
-	return packages
+	if c.Installed != "" {
+		pkg.Version = c.Installed
+	}
+	if c.InstalledTime > 0 {
+		pkg.InstallDate = time.Unix(c.InstalledTime, 0)
+	}
+	return pkg
+}
+
+func (c homebrewCask) dependencies() []string {
+	knownVersions := c.Installed != "" && c.Version != ""
+	versionMismatch := knownVersions && c.Installed != c.Version
+	if versionMismatch {
+		return nil
+	}
+	return c.DependsOn.dependencies()
+}
+
+func (d *homebrewCaskDependencies) dependencies() []string {
+	if d == nil {
+		return nil
+	}
+	names := make([]string, 0, len(d.Formula)+len(d.Cask))
+	for _, name := range d.Formula {
+		names = append(names, core.ToolHomebrew+"/"+name)
+	}
+	for _, name := range d.Cask {
+		names = append(names, homebrewCaskTool+"/"+name)
+	}
+	return names
 }

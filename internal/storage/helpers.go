@@ -387,11 +387,25 @@ func removesPackages(record core.ExecutionRecord) bool {
 }
 
 func (j *JSONStorage) setPackage(pkg *core.PackageInfo) {
+	toolPackages := j.ensureToolPackages(pkg.Tool)
+	current := toolPackages[pkg.Name]
 	stored := copyPackageValue(*pkg)
 	stored.UpdatedAt = time.Now().UnixNano()
-	toolPackages := j.ensureToolPackages(pkg.Tool)
+	stored.MetadataUpdatedAt = current.MetadataUpdatedAt
+	if !hasSamePackageMetadata(stored, current) {
+		stored.MetadataUpdatedAt = stored.UpdatedAt
+	}
 	toolPackages[pkg.Name] = stored
 	j.clearPackageTombstone(pkg.Tool, pkg.Name)
+}
+
+func hasSamePackageMetadata(first, second core.PackageInfo) bool {
+	sameDescription := first.Description == second.Description
+	sameHomepage := first.Homepage == second.Homepage
+	sameDependencies := slices.Equal(first.Dependencies, second.Dependencies)
+	samePresence := (first.Dependencies == nil) == (second.Dependencies == nil)
+	isSame := sameDescription && sameHomepage && sameDependencies && samePresence
+	return isSame
 }
 
 func (j *JSONStorage) updatePackageInternal(tool, name string, timestamp time.Time) {
@@ -466,7 +480,26 @@ func (j *JSONStorage) applyScannedPackage(pkg *core.PackageInfo, startedAt time.
 	if packageUpdatedAfter(current, startedAt) {
 		preserveConcurrentUsage(&stored, current)
 	}
+	preserveScanMetadata(&stored, current, startedAt)
 	j.setPackage(&stored)
+}
+
+func preserveScanMetadata(scanned *core.PackageInfo, current core.PackageInfo, startedAt time.Time) {
+	newer := !startedAt.IsZero() && current.MetadataUpdatedAt >= startedAt.UnixNano()
+	preserveDescription := scanned.Description == "" || newer && current.Description != ""
+	if preserveDescription {
+		scanned.Description = current.Description
+	}
+	preserveHomepage := scanned.Homepage == "" || newer && current.Homepage != ""
+	if preserveHomepage {
+		scanned.Homepage = current.Homepage
+	}
+	preserveDependencies := scanned.Dependencies == nil || newer && current.Dependencies != nil
+	sameVersion := scanned.Version == current.Version
+	keepDependencies := sameVersion && preserveDependencies
+	if keepDependencies {
+		scanned.Dependencies = slices.Clone(current.Dependencies)
+	}
 }
 
 func (j *JSONStorage) packageHistoryForScan(tool, name string) core.PackageInfo {
@@ -927,7 +960,7 @@ func copyExecutionValue(record core.ExecutionRecord) core.ExecutionRecord {
 }
 
 func copyPackageValue(pkg core.PackageInfo) core.PackageInfo {
-	pkg.Dependencies = copyStringSlice(pkg.Dependencies)
+	pkg.Dependencies = slices.Clone(pkg.Dependencies)
 	return pkg
 }
 

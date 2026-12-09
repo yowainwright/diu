@@ -7,6 +7,26 @@ import (
 	"time"
 )
 
+func TestPackageInfoRoundTripsProjectMetadata(t *testing.T) {
+	data := []byte(`{"name":"jq","description":"JSON processor","homepage":"https://jqlang.org/"}`)
+	var pkg PackageInfo
+	if err := json.Unmarshal(data, &pkg); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatal(err)
+	}
+	metadataLost := fields["description"] != "JSON processor" || fields["homepage"] != "https://jqlang.org/"
+	if metadataLost {
+		t.Fatalf("project metadata lost: %s", encoded)
+	}
+}
+
 func sampleExecutionRecord() ExecutionRecord {
 	return ExecutionRecord{
 		ID:               "test-123",

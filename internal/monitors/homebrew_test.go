@@ -2,6 +2,9 @@ package monitors
 
 import (
 	"context"
+	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/yowainwright/diu/internal/core"
@@ -303,12 +306,13 @@ func TestHomebrewGetInstalledPackagesWithFakeBrew(t *testing.T) {
 	assertDetectedHomebrewPackages(t, packages)
 }
 
-const fakeHomebrewInfoScript = `#!/bin/sh
+const fakeHomebrewInfoScript = fakeHomebrewMetadataScript + fakeHomebrewListScript
+
+const fakeHomebrewMetadataScript = `#!/bin/sh
 if [ "$1" = "info" ] && [ "$2" = "--json=v2" ] && [ "$3" = "--installed" ]; then
-  printf '%s\n' '{"formulae":[{"name":"jq","dependencies":["oniguruma"],"installed":[{"version":"1.7","time":1704164645}]}],"casks":[{"token":"firefox","version":"128.0","installed_time":1704164645}]}'
+  printf '%s\n' '{"formulae":[{"name":"jq","desc":"JSON processor","homepage":"https://jqlang.org/","dependencies":["definition-only"],"installed":[{"version":"1.7.1","time":1704164645,"runtime_dependencies":[{"full_name":"oniguruma","declared_directly":true},{"full_name":"transitive","declared_directly":false}]}]}],"casks":[{"token":"firefox","desc":"Web browser","homepage":"https://www.mozilla.org/firefox/","version":"999.0","installed":"128.0","installed_time":1704164645}]}'
   exit 0
 fi
-exit 2
 `
 
 func testHomebrewConfig() *core.Config {
@@ -360,14 +364,18 @@ func packagesByName(packages []*core.PackageInfo) map[string]*core.PackageInfo {
 func assertDetectedJQPackage(t *testing.T, pkg *core.PackageInfo) {
 	t.Helper()
 
-	hasJQVersion := pkg.Version == "1.7"
+	hasJQVersion := pkg.Version == "1.7.1"
 	hasJQTool := pkg.Tool == core.ToolHomebrew
 	hasJQPackage := hasJQVersion && hasJQTool
 	if !hasJQPackage {
 		t.Fatalf("Unexpected jq package: %#v", pkg)
 	}
-	if len(pkg.Dependencies) != 0 {
+	if !slices.Equal(pkg.Dependencies, []string{"oniguruma"}) {
 		t.Fatalf("Unexpected jq dependencies: %#v", pkg.Dependencies)
+	}
+	metadataLost := pkg.Description != "JSON processor" || pkg.Homepage != "https://jqlang.org/"
+	if metadataLost {
+		t.Fatalf("jq project metadata = %#v", pkg)
 	}
 }
 
@@ -376,6 +384,93 @@ func assertDetectedFirefoxPackage(t *testing.T, pkg *core.PackageInfo) {
 
 	if pkg.Tool != homebrewCaskTool {
 		t.Fatalf("Unexpected firefox package: %#v", pkg)
+	}
+	metadataLost := pkg.Description != "Web browser" || pkg.Homepage != "https://www.mozilla.org/firefox/"
+	if metadataLost {
+		t.Fatalf("firefox project metadata = %#v", pkg)
+	}
+	if pkg.Version != "128.0" {
+		t.Fatalf("firefox installed version = %q", pkg.Version)
+	}
+}
+
+func TestHomebrewPrefersMetadataWhenListsAlsoSucceed(t *testing.T) {
+	script := fakeHomebrewInfoScript + fakeHomebrewListScript
+	script = strings.Replace(script, "exit 2\n", "", 1)
+	prependFakeCommand(t, homebrewCommandName, script)
+	monitor := initializedHomebrewMonitor(t, testHomebrewConfig())
+	packages := installedHomebrewPackages(t, monitor)
+	if packages[0].Description != "JSON processor" {
+		t.Fatalf("metadata bypassed by list: %#v", packages[0])
+	}
+}
+
+func TestHomebrewCaskReportsKnownEmptyDependencies(t *testing.T) {
+	var cask homebrewCask
+	data := []byte(`{"token":"app","depends_on":{}}`)
+	if err := json.Unmarshal(data, &cask); err != nil {
+		t.Fatal(err)
+	}
+	pkg := cask.packageInfo()
+	if pkg.Dependencies == nil {
+		t.Fatal("known empty dependencies would restore removed relationships during merging")
+	}
+}
+
+func TestHomebrewDoesNotAssumeUnmarkedDependenciesAreDirect(t *testing.T) {
+	var installation homebrewInstallation
+	data := []byte(`{"runtime_dependencies":[{"full_name":"unconfirmed"}]}`)
+	if err := json.Unmarshal(data, &installation); err != nil {
+		t.Fatal(err)
+	}
+	if got := installation.dependencies(); len(got) != 0 {
+		t.Fatalf("unconfirmed dependency shown as direct: %v", got)
+	}
+}
+
+func TestHomebrewCaskSkipsDependenciesFromDifferentVersion(t *testing.T) {
+	cask := homebrewCask{
+		Version: "2.0", Installed: "1.0",
+		DependsOn: &homebrewCaskDependencies{Formula: []string{"new-dependency"}},
+	}
+	pkg := cask.packageInfo()
+	if pkg.Dependencies != nil {
+		t.Fatalf("new definition attributed to old installation: %v", pkg.Dependencies)
+	}
+}
+
+func TestHomebrewRetainsInstalledPackagesMissingFromMetadata(t *testing.T) {
+	lists := strings.Replace(fakeHomebrewListScript, "jq 1.7.1\\n", "jq 1.7.1\\norphan 2.0\\n", 1)
+	metadata := fakeHomebrewMetadataScript
+	prependFakeCommand(t, homebrewCommandName, metadata+lists)
+	monitor := initializedHomebrewMonitor(t, testHomebrewConfig())
+	packages := packagesByName(installedHomebrewPackages(t, monitor))
+	orphan := packages["orphan"]
+	if orphan == nil {
+		t.Fatal("installed package missing metadata was lost from the authoritative scan")
+	}
+	if orphan.Version != "2.0" {
+		t.Fatalf("list-only version = %q", orphan.Version)
+	}
+}
+
+func TestHomebrewRetainsInstalledListWhenMetadataIsEmpty(t *testing.T) {
+	for _, value := range []string{"{}", "null"} {
+		metadata := "#!/bin/sh\nif [ \"$1\" = \"info\" ]; then printf '%s\\n' '" + value + "'; exit 0; fi\n"
+		prependFakeCommand(t, homebrewCommandName, metadata+fakeHomebrewListScript)
+		monitor := initializedHomebrewMonitor(t, testHomebrewConfig())
+		packages := installedHomebrewPackages(t, monitor)
+		if len(packages) != 2 {
+			t.Fatalf("empty metadata %q replaced installed list: %v", value, packages)
+		}
+	}
+}
+
+func TestHomebrewRequiresInstalledListBeforeReconciliation(t *testing.T) {
+	prependFakeCommand(t, homebrewCommandName, fakeHomebrewMetadataScript+"exit 2\n")
+	monitor := initializedHomebrewMonitor(t, testHomebrewConfig())
+	if _, err := monitor.GetInstalledPackages(); err == nil {
+		t.Fatal("metadata-only result was accepted as an exhaustive installed inventory")
 	}
 }
 
@@ -419,8 +514,8 @@ func TestHomebrewRejectsInvalidInstalledInfo(t *testing.T) {
 	config.Tools.Homebrew.ShouldTrackCasks = false
 	monitor := initializedHomebrewMonitor(t, config)
 
-	if _, err := monitor.formulae(); err == nil {
-		t.Fatal("formulae should reject invalid Homebrew JSON")
+	if _, err := monitor.installedInfo(); err == nil {
+		t.Fatal("installedInfo should reject invalid Homebrew JSON")
 	}
 }
 
