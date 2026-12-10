@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +17,114 @@ import (
 	"github.com/yowainwright/diu/internal/core"
 	"github.com/yowainwright/diu/internal/storage"
 )
+
+type browserChunkReader struct {
+	chunks []string
+}
+
+func TestBrowserTerminalReadableEOFExits(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	terminal := &browserTerminal{file: reader, ctx: context.Background()}
+	var data [1]byte
+	_, err = terminal.Read(data[:])
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("readable EOF = %v, want EOF", err)
+	}
+}
+
+func (r *browserChunkReader) Read(p []byte) (int, error) {
+	if len(r.chunks) == 0 {
+		return 0, io.EOF
+	}
+	chunk := r.chunks[0]
+	r.chunks = r.chunks[1:]
+	if chunk == "" {
+		return 0, errBrowserIdle
+	}
+	return copy(p, chunk), nil
+}
+
+func TestReadBrowserKeyPreservesShortcutAfterEscape(t *testing.T) {
+	reader := bufio.NewReader(strings.NewReader("\x1bq\x1b\x1b[B"))
+	for _, want := range []string{"escape", "q", "escape", "down"} {
+		key, err := readBrowserKey(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key != want {
+			t.Fatalf("key = %q, want %q", key, want)
+		}
+	}
+}
+
+func TestReadBrowserKeyKeepsInputAcrossIdleReads(t *testing.T) {
+	chunks := []string{"\x1b[", "", "B", "\xc3", "", "\xa9", "\xf0", "", "\x9f", "", "\x8c", "", "\x8d", "q"}
+	reader := bufio.NewReader(&browserChunkReader{chunks: chunks})
+	for _, want := range []string{"down", "é", "🌍", "q"} {
+		key, err := readBrowserKey(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key != want {
+			t.Fatalf("key = %q, want %q", key, want)
+		}
+	}
+}
+
+func TestReadBrowserKeyTimesOutIncompleteSequence(t *testing.T) {
+	chunks := []string{"\x1b[", "", "", "", "", "q", "\x1bO", "", "", "", "", "q"}
+	reader := bufio.NewReader(&browserChunkReader{chunks: chunks})
+	for _, want := range []string{"escape", "q", "escape", "q"} {
+		key, err := readBrowserKey(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key != want {
+			t.Fatalf("key = %q, want %q", key, want)
+		}
+	}
+}
+
+func TestReadBrowserKeyDecodesTerminalKeys(t *testing.T) {
+	cases := map[string]string{
+		"q": "q", "\r": "enter", "\n": "enter", "\x1b": "escape",
+		"\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down",
+		"\x1b[5~": "pageup", "\x1b[6~": "pagedown", "\x7f": "backspace",
+		"\x08": "backspace", "\x1b[C": "", "\x1b[": "", "é": "é",
+		"\xc3": "�",
+	}
+	for input, want := range cases {
+		t.Run(fmt.Sprintf("%q", input), func(t *testing.T) {
+			key, err := readBrowserKey(bufio.NewReader(strings.NewReader(input)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if key != want {
+				t.Fatalf("key = %q, want %q", key, want)
+			}
+		})
+	}
+}
+
+func TestReadBrowserKeyPreservesFollowingShortcut(t *testing.T) {
+	reader := bufio.NewReader(strings.NewReader("\x1b[Bq"))
+	for _, want := range []string{"down", "q"} {
+		key, err := readBrowserKey(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key != want {
+			t.Fatalf("key = %q, want %q", key, want)
+		}
+	}
+}
 
 func assertInvalidReportingFlags(t *testing.T, args []string) {
 	t.Helper()

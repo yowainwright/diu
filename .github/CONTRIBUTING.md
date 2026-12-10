@@ -13,7 +13,7 @@ DIU tracks tool usage locally and uses only the Go standard library.
 ## Development Setup
 
 <!-- Development requirements derived from go.mod, .mise.toml, and .github/workflows/ci.yml -->
-Use Go 1.27.4. `mise install` selects Go and the configured build tools. Docker is needed for Docker E2E tests.
+Use Go 1.27.5. `mise install` selects Go and the configured build tools. Docker is needed for Docker E2E tests.
 
 Common commands:
 

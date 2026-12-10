@@ -21,6 +21,8 @@ exec zsh -l
 
 Subsequent zsh terminals load tracking automatically. Supports Apple Silicon and Intel Macs.
 
+Run `diu` to browse installed packages. Use `diu --help` for command help.
+
 ## Why was this built?
 
 We install a lot of tools on a macs every day. But, do we use them? DUI aims to provide a dead simple way to know what we've installed and used  on our macs. 
@@ -186,6 +188,22 @@ Tool usage:
 ```
 
 ### `diu manage`
+
+Bare `diu` and `diu manage` open the same package browser in an interactive terminal.
+
+| Key | Behavior |
+| --- | --- |
+| ↑ / ↓ | Select a package |
+| Page Up / Page Down | Change pages (`p` / `n` also work) |
+| Enter | Show the selected package's details |
+| / | Search; Enter applies, Esc cancels |
+| u | Uninstall the selected package after typing its exact name to confirm |
+| q | Quit |
+
+Keys respond immediately. Press Esc to return from details. `diu check` opens the same browser with uninstall disabled.
+
+The browser requires terminal input and stderr, with `CI` unset and `TERM` other than `dumb`.
+Outside an interactive terminal, bare `diu` prints usage; explicit `diu manage` retains its table output.
 
 ```sh
 diu manage --uninstall ripgrep --tool homebrew --dry-run
@@ -430,18 +448,109 @@ diu <version> (commit <commit>, built <date>)
 
 | Ecosystem | Managers | Inventory |
 | --- | --- | --- |
-| macOS | Homebrew | Formulae and casks |
-| JavaScript | npm, pnpm, Bun | Global packages |
-| Go | Go | Binaries in `GOBIN` or `GOPATH/bin` |
-| Rust | Cargo | Installed CLI crates and their binaries |
-| Python | pip, uv, pipx | pip packages, uv tools, and pipx applications |
-| Ruby | RubyGems (`gem`) | CLI gems in the active Ruby environment |
-| kubectl | Krew | Plugins installed under `KREW_ROOT` or `~/.krew` |
+| macOS | homebrew | formulae and casks |
+| js | npm, pnpm, Bun | global packages |
+| go | go | binaries in `GOBIN` or `GOPATH/bin` |
+| rust | cargo | installed CLI crates and their binaries |
+| python | pip, uv, pipx | pip packages, uv tools, and pipx applications |
+| ruby | rubygems (`gem`) | CLI gems in the active Ruby environment |
+| kubectl | krew | plugins installed under `KREW_ROOT` or `~/.krew` |
 
 Krew tracks literal `kubectl <plugin>` commands and direct plugin executables.
 
 RubyGems command tracking supports generated wrappers and direct source links.
 Commands exposed through Ruby version-manager shims, such as rbenv, are recorded as generic executable usage.
+
+## Development
+
+See [CONTRIBUTING.md](.github/CONTRIBUTING.md) for development commands and [internal/AGENTS.md](internal/AGENTS.md) for package file conventions. Unit tests sit beside source.
+
+<details>
+<summary>Code layout and internal flows</summary>
+
+### CLI
+
+```text
+cmd/diu/
+├── main.go         Entry point and commands
+├── cli.go          Shared flags, output, terminal input
+├── cli_darwin.go   macOS input readiness
+├── cli_linux.go    Linux input readiness
+├── config.go       Settings
+├── daemon.go       Daemon control and login service
+├── diagnostics.go  Diagnostic reports
+├── executables.go  Tool discovery
+├── inventory.go    Installed package scans
+├── packages.go     Usage browser and uninstall
+├── query.go        History and statistics
+├── setup.go        Setup, uninstall, backup, cleanup
+├── shell.go        Zsh integration
+├── status.go       Tracking status
+└── record/         Background recording
+```
+
+The browser in [packages.go](cmd/diu/packages.go) uses terminal input from [cli.go](cmd/diu/cli.go). It saves terminal settings through system `stty`, reads keys after checking input readiness, and redraws in the alternate screen. It restores terminal settings on exit or handled interruption, and before exact-name uninstall confirmation and package-manager execution.
+
+### Internal packages
+
+```text
+internal/
+├── core/           Configuration and record types
+├── daemon/         Events, sockets, HTTP API, scheduled work
+├── dx/             Commands, terminal UI, process runner
+├── helpers/        Collections, line parsing, cancellable waits
+├── monitors/       Package inventory and command parsing
+├── observability/  Logs and redaction
+├── safefs/         File access and atomic writes
+└── storage/        Inventory, history, backups
+```
+
+### Setup flow
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant CLI as diu setup
+    participant Managers as internal/monitors
+    participant Store as internal/storage
+    participant Hook as shell-integration.zsh
+    participant Zsh as ~/.zshrc
+    participant Login as macOS launchd
+    User->>CLI: Enable tracking
+    CLI->>CLI: Stop existing daemon
+    CLI->>Managers: Read installed packages
+    Managers-->>CLI: Inventory
+    CLI->>Store: Save inventory
+    CLI->>Hook: Write zsh integration
+    CLI->>Zsh: Add integration source line
+    CLI->>Login: Install and start daemon
+```
+
+[cmd/diu/daemon.go](cmd/diu/daemon.go) manages the daemon process; [internal/daemon](internal/daemon) runs it.
+
+### Recording flow
+
+```mermaid
+sequenceDiagram
+    participant Zsh as Interactive zsh
+    participant Recorder as cmd/diu/record
+    participant Daemon as internal/daemon
+    participant Store as internal/storage
+    participant CLI as CLI queries
+    Zsh->>Recorder: Launch attempt
+    Recorder->>Daemon: Send event over Unix socket
+    alt Send succeeds
+        Daemon->>Store: Save accepted events and update usage
+    else Send fails
+        Recorder->>Store: Save event and update usage
+    end
+    CLI->>Store: Query usage
+    Store-->>CLI: Results
+```
+
+Recording is best effort.
+
+</details>
 
 ## License
 

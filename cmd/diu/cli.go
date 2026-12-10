@@ -1,14 +1,22 @@
 package main
 
 import (
+	"bufio"
+	"context"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/yowainwright/diu/internal/core"
 	"github.com/yowainwright/diu/internal/dx"
@@ -18,6 +26,235 @@ import (
 type command = dx.Command
 
 type flag = dx.Flag
+
+type browserTerminal struct {
+	file  *os.File
+	state string
+	ctx   context.Context
+	stop  context.CancelFunc
+}
+
+var errBrowserIdle = errors.New("waiting for browser key")
+
+func startBrowserTerminal() (*browserTerminal, error) {
+	if !isTerminal() {
+		return nil, nil
+	}
+	state, err := browserStty(os.Stdin, "-g")
+	if err != nil {
+		return nil, err
+	}
+	terminal := &browserTerminal{file: os.Stdin, state: state}
+	if err := terminal.resume(); err != nil {
+		return nil, errors.Join(err, terminal.restore())
+	}
+	return terminal, nil
+}
+
+func browserStty(file *os.File, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	defer cancel()
+	var stdout, stderr strings.Builder
+	runner := dx.NewRunner(file, &stdout, &stderr)
+	if err := runner.Run(ctx, "/bin/stty", args...); err != nil {
+		return "", fmt.Errorf("configure browser terminal: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
+func (t *browserTerminal) resume() error {
+	if t == nil {
+		return nil
+	}
+	t.ctx, t.stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	_, err := browserStty(t.file, "-icanon", "-echo", "min", "1", "time", "0")
+	return err
+}
+
+func (t *browserTerminal) restore() error {
+	if t == nil {
+		return nil
+	}
+	_, err := browserStty(t.file, t.state)
+	t.stop()
+	return err
+}
+
+func (t *browserTerminal) Read(p []byte) (int, error) {
+	if err := t.ctx.Err(); err != nil {
+		return 0, err
+	}
+	isReady, err := browserInputReady(t.file, 100*time.Millisecond)
+	if err != nil {
+		return 0, err
+	}
+	if !isReady {
+		return 0, errBrowserIdle
+	}
+	return t.file.Read(p[:1])
+}
+
+func browserInputReady(file *os.File, wait time.Duration) (bool, error) {
+	fd, readSet, err := browserReadSet(file)
+	if err != nil {
+		return false, err
+	}
+	timeout := syscall.NsecToTimeval(wait.Nanoseconds())
+	if err := selectBrowserInput(fd+1, readSet, &timeout); err != nil {
+		if errors.Is(err, syscall.EINTR) {
+			return false, nil
+		}
+		return false, fmt.Errorf("wait for browser input: %w", err)
+	}
+	wordBits := 8 * binary.Size(readSet.Bits[0])
+	readyBits := readSet.Bits[fd/wordBits]
+	return readyBits != 0, nil
+}
+
+func browserReadSet(file *os.File) (int, *syscall.FdSet, error) {
+	fd := int(file.Fd())
+	readSet := &syscall.FdSet{}
+	wordBits := 8 * binary.Size(readSet.Bits[0])
+	isInvalid := fd < 0 || fd >= len(readSet.Bits)*wordBits
+	if isInvalid {
+		return 0, nil, errors.New("browser input descriptor is out of range")
+	}
+	readSet.Bits[fd/wordBits] = 1 << (fd % wordBits)
+	return fd, readSet, nil
+}
+
+func (t *browserTerminal) discardInput() error {
+	if t == nil {
+		return nil
+	}
+	for {
+		isReady, err := browserInputReady(t.file, 0)
+		if err != nil {
+			return err
+		}
+		if !isReady {
+			return nil
+		}
+		var pending [256]byte
+		if _, err := t.file.Read(pending[:]); err != nil {
+			return err
+		}
+	}
+}
+
+func readBrowserKey(reader *bufio.Reader) (string, error) {
+	value, err := readBrowserRune(reader)
+	if err != nil {
+		return "", err
+	}
+	if value == '\x1b' {
+		return readBrowserEscape(reader)
+	}
+	return browserRuneKey(value), nil
+}
+
+func readBrowserRune(reader *bufio.Reader) (rune, error) {
+	for size := 1; ; {
+		prefix, err := reader.Peek(size)
+		if errors.Is(err, errBrowserIdle) {
+			continue
+		}
+		truncated := errors.Is(err, io.EOF) && len(prefix) > 0
+		canDecode := truncated || utf8.FullRune(prefix)
+		if canDecode {
+			value, width := utf8.DecodeRune(prefix)
+			_, err := reader.Discard(width)
+			return value, err
+		}
+		if err != nil {
+			return 0, err
+		}
+		size++
+	}
+}
+
+func browserRuneKey(value rune) string {
+	switch value {
+	case '\r', '\n':
+		return "enter"
+	case '\x7f', '\x08':
+		return "backspace"
+	case '\x03', '\x04':
+		return "quit"
+	}
+	if unicode.IsControl(value) {
+		return ""
+	}
+	return string(value)
+}
+
+func readBrowserEscape(reader *bufio.Reader) (string, error) {
+	first, err := reader.ReadByte()
+	isIncomplete := errors.Is(err, io.EOF) || errors.Is(err, errBrowserIdle)
+	if isIncomplete {
+		return "escape", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	isUnknown := first != '[' && first != 'O'
+	if isUnknown {
+		return "escape", reader.UnreadByte()
+	}
+	return readBrowserSequence(reader)
+}
+
+func readBrowserSequence(reader *bufio.Reader) (string, error) {
+	sequence := ""
+	for len(sequence) < 8 {
+		value, err := readBrowserSequenceByte(reader)
+		if err != nil {
+			return incompleteBrowserSequence(err)
+		}
+		sequence += string(value)
+		isFinal := value >= 0x40 && value <= 0x7e
+		if isFinal {
+			return browserSequenceKey(sequence), nil
+		}
+	}
+	return "", nil
+}
+
+func incompleteBrowserSequence(err error) (string, error) {
+	if errors.Is(err, errBrowserIdle) {
+		return "escape", nil
+	}
+	if errors.Is(err, io.EOF) {
+		return "", nil
+	}
+	return "", err
+}
+
+func readBrowserSequenceByte(reader *bufio.Reader) (byte, error) {
+	const maxIdleReads = 3
+	for range maxIdleReads {
+		value, err := reader.ReadByte()
+		if !errors.Is(err, errBrowserIdle) {
+			return value, err
+		}
+	}
+	return 0, errBrowserIdle
+}
+
+func browserSequenceKey(sequence string) string {
+	switch sequence {
+	case "A":
+		return "up"
+	case "B":
+		return "down"
+	case "5~":
+		return "pageup"
+	case "6~":
+		return "pagedown"
+	default:
+		return ""
+	}
+}
 
 func addReportFormatFlag(cmd *command) {
 	var format string

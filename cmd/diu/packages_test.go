@@ -417,7 +417,7 @@ func TestPackageBrowserQuitsCleanly(t *testing.T) {
 
 	var runErr error
 	var output string
-	withStdin(t, "q\n", func() {
+	withStdin(t, "q", func() {
 		output = captureStderr(t, func() {
 			canUninstall := false
 			runErr = runPackageBrowser(canUninstall)
@@ -432,13 +432,56 @@ func TestPackageBrowserQuitsCleanly(t *testing.T) {
 	if !hasBrowserOutput {
 		t.Fatalf("browser output = %q", output)
 	}
+	assertOutputOmits(t, output, "Action:")
+}
+
+func TestPackageBrowserSelectionFollowsArrowAndPageKeys(t *testing.T) {
+	packages := make([]*core.PackageInfo, 15)
+	browser := packageBrowser{}
+	cases := []struct {
+		key               string
+		selection, offset int
+	}{{"up", 0, 0}, {"down", 1, 0}, {"pagedown", 13, 12},
+		{"pagedown", 14, 12}, {"down", 14, 12}, {"pageup", 2, 0}, {"up", 1, 0}}
+	for _, tt := range cases {
+		if _, err := browser.handleInput(tt.key, packages); err != nil {
+			t.Fatal(err)
+		}
+		isWrong := browser.selection != tt.selection || browser.offset != tt.offset
+		if isWrong {
+			t.Fatalf("%s: selection/offset = %d/%d, want %d/%d", tt.key,
+				browser.selection, browser.offset, tt.selection, tt.offset)
+		}
+	}
+}
+
+func TestPackageBrowserEmptySelectionIsHarmless(t *testing.T) {
+	browser := packageBrowser{canUninstall: true}
+	for _, key := range []string{"up", "down", "pageup", "pagedown", "enter", "u", "?"} {
+		if _, err := browser.handleInput(key, nil); err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+	}
+}
+
+func TestPackageBrowserEnterShowsHighlightedDetails(t *testing.T) {
+	config := setupTestHomeConfig(t)
+	store := openTestStore(t, config)
+	updateTestPackage(t, store, &core.PackageInfo{Name: "one", Tool: core.ToolNPM})
+	updateTestPackage(t, store, &core.PackageInfo{Name: "two", Tool: core.ToolNPM, Version: "2.0"})
+	closeTestStore(t, store)
+	canUninstall := false
+	output := runPackageBrowserForTest(t, "\x1b[B\rq", canUninstall)
+	assertOutputContains(t, output, "Version: 2.0")
+	assertOutputContains(t, output, "↑/↓")
+	assertOutputOmits(t, output, "Action:")
 }
 
 func TestBrowserShowsPackageFirstMetadata(t *testing.T) {
 	t.Setenv("DIU_COLOR", "never")
 	pkg := browserDisplayPackage()
-	canUninstall := true
-	output := captureStderr(t, func() { printBrowserScreen([]*core.PackageInfo{pkg}, 0, "", canUninstall, nil) })
+	browser := packageBrowser{canUninstall: true}
+	output := captureStderr(t, func() { browser.printScreen([]*core.PackageInfo{pkg}) })
 	previous := -1
 	for _, header := range []string{"package", "uses", "last used", "required by", "description"} {
 		index := strings.Index(output, header)
@@ -458,8 +501,8 @@ func TestBrowserProjectLinkOnlyWrapsMarker(t *testing.T) {
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "xterm-256color")
 	pkg := browserDisplayPackage()
-	canUninstall := true
-	output := captureStderr(t, func() { printBrowserScreen([]*core.PackageInfo{pkg}, 0, "", canUninstall, nil) })
+	browser := packageBrowser{canUninstall: true}
+	output := captureStderr(t, func() { browser.printScreen([]*core.PackageInfo{pkg}) })
 	opening := "\x1b]8;;https://jqlang.org/\x1b\\"
 	linkIndex := strings.Index(output, opening)
 	descriptionIndex := strings.Index(output, "JSON processor")
@@ -510,8 +553,8 @@ func TestBrowserFitsLongDescriptionsWithinEightyColumns(t *testing.T) {
 	pkg := browserDisplayPackage()
 	pkg.Name = strings.Repeat("long", 10)
 	pkg.Description = strings.Repeat("description ", 30)
-	canUninstall := true
-	output := captureStderr(t, func() { printBrowserScreen([]*core.PackageInfo{pkg}, 0, "", canUninstall, nil) })
+	browser := packageBrowser{canUninstall: true}
+	output := captureStderr(t, func() { browser.printScreen([]*core.PackageInfo{pkg}) })
 	if !strings.Contains(output, "description ") {
 		t.Fatalf("description omitted: %q", output)
 	}
@@ -547,13 +590,129 @@ func TestPackageBrowserNavigatesSearchesAndShowsDetails(t *testing.T) {
 	t.Setenv("DIU_COLOR", "never")
 	addBrowserNavigationPackages(t)
 
-	input := "n\np\n/\ntarget\n1\nq\n"
+	input := "np/target\n\nq"
 	canUninstall := false
 	output := runPackageBrowserForTest(t, input, canUninstall)
 	for _, text := range []string{"Search: target", "target-package", "Version: 1.2.3", "Path: /opt/target"} {
 		if !strings.Contains(output, text) {
 			t.Fatalf("browser output = %q, want %q", output, text)
 		}
+	}
+}
+
+func TestPackageBrowserUninstallsConfirmedPackage(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	prependFakeCommand(t, "npm", "#!/bin/sh\nexit 0\n")
+	config := setupTestHomeConfig(t)
+	store := openTestStore(t, config)
+	updateTestPackage(t, store, &core.PackageInfo{Name: "typescript", Tool: core.ToolNPM})
+	closeTestStore(t, store)
+
+	canUninstall := true
+	output := runPackageBrowserForTest(t, "utypescript\nq", canUninstall)
+	if !strings.Contains(output, "[ok] typescript uninstalled") {
+		t.Fatalf("browser output = %q", output)
+	}
+	assertNoNPMPackagesTracked(t, config)
+	assertOutputOmits(t, output, "Package number")
+}
+
+func assertNoNPMPackagesTracked(t *testing.T, config *core.Config) {
+	t.Helper()
+
+	store := openTestStore(t, config)
+	defer closeTestStore(t, store)
+	packages, err := store.GetPackages(core.ToolNPM)
+	if err != nil {
+		t.Fatalf("GetPackages failed: %v", err)
+	}
+	if len(packages) != 0 {
+		t.Fatalf("packages after uninstall = %#v", packages)
+	}
+}
+
+func TestPackageBrowserCancelsUninstall(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	config := setupTestHomeConfig(t)
+	store := openTestStore(t, config)
+	updateTestPackage(t, store, &core.PackageInfo{Name: "typescript", Tool: core.ToolNPM})
+	closeTestStore(t, store)
+
+	canUninstall := true
+	output := runPackageBrowserForTest(t, "uwrong\nq", canUninstall)
+	assertOutputContains(t, output, "uninstall cancelled")
+	store = openTestStore(t, config)
+	defer closeTestStore(t, store)
+	packages, err := store.GetPackages(core.ToolNPM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(packages) != 1 {
+		t.Fatalf("cancelled uninstall changed inventory: %v", packages)
+	}
+}
+
+func TestPackageBrowserSearchCancelsWithoutChangingSelection(t *testing.T) {
+	browser := packageBrowser{search: "old", selection: 13, offset: 12}
+	for _, key := range []string{"/", "q", "u", "escape"} {
+		if _, err := browser.handleInput(key, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	isWrongPosition := browser.selection != 13 || browser.offset != 12
+	isWrong := browser.search != "old" || isWrongPosition
+	if isWrong {
+		t.Fatalf("cancelled search changed browser: %+v", browser)
+	}
+}
+
+func TestPackageBrowserSearchAppliesTextAndBackspace(t *testing.T) {
+	browser := packageBrowser{selection: 13, offset: 12}
+	for _, key := range []string{"/", "q", "u", "é", "backspace", "enter"} {
+		if _, err := browser.handleInput(key, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	isWrongPosition := browser.selection != 0 || browser.offset != 0
+	isWrong := browser.search != "qu" || isWrongPosition
+	if isWrong {
+		t.Fatalf("search did not apply: %+v", browser)
+	}
+}
+
+func TestPackageBrowserReadOnlyDoesNotAskToUninstall(t *testing.T) {
+	addBrowserNavigationPackages(t)
+	canUninstall := false
+	output := runPackageBrowserForTest(t, "uq", canUninstall)
+	assertOutputOmits(t, output, "Type target-package")
+	assertOutputOmits(t, output, "u uninstall")
+}
+
+func TestPackageBrowserEOFExitsCleanly(t *testing.T) {
+	setupTestHomeConfig(t)
+	canUninstall := true
+	output := runPackageBrowserForTest(t, "", canUninstall)
+	assertOutputContains(t, output, "No packages found")
+}
+
+func TestPackageBrowserConfirmationEOFExits(t *testing.T) {
+	addBrowserNavigationPackages(t)
+	canUninstall := true
+	output := runPackageBrowserForTest(t, "u", canUninstall)
+	if count := strings.Count(output, "DIU Packages"); count != 1 {
+		t.Fatalf("confirmation EOF resumed browser %d times", count-1)
+	}
+}
+
+func TestPackageBrowserEmptySearchClearsFilter(t *testing.T) {
+	browser := packageBrowser{search: "old"}
+	for _, key := range []string{"/", "enter"} {
+		if _, err := browser.handleInput(key, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if browser.search != "" {
+		t.Fatalf("empty search retained filter: %q", browser.search)
 	}
 }
 
@@ -594,62 +753,6 @@ func runPackageBrowserForTest(t *testing.T, input string, canUninstall bool) str
 		t.Fatalf("runPackageBrowser failed: %v", runErr)
 	}
 	return output
-}
-
-func TestPackageBrowserUninstallsConfirmedPackage(t *testing.T) {
-	t.Setenv("DIU_COLOR", "never")
-	prependFakeCommand(t, "npm", "#!/bin/sh\nexit 0\n")
-	config := setupTestHomeConfig(t)
-	store := openTestStore(t, config)
-	updateTestPackage(t, store, &core.PackageInfo{Name: "typescript", Tool: core.ToolNPM})
-	closeTestStore(t, store)
-
-	canUninstall := true
-	output := runPackageBrowserForTest(t, "u\n1\ntypescript\nq\n", canUninstall)
-	if !strings.Contains(output, "[ok] typescript uninstalled") {
-		t.Fatalf("browser output = %q", output)
-	}
-	assertNoNPMPackagesTracked(t, config)
-}
-
-func assertNoNPMPackagesTracked(t *testing.T, config *core.Config) {
-	t.Helper()
-
-	store := openTestStore(t, config)
-	defer closeTestStore(t, store)
-	packages, err := store.GetPackages(core.ToolNPM)
-	if err != nil {
-		t.Fatalf("GetPackages failed: %v", err)
-	}
-	if len(packages) != 0 {
-		t.Fatalf("packages after uninstall = %#v", packages)
-	}
-}
-
-func TestPackageBrowserReportsInvalidSelectionsAndCancellation(t *testing.T) {
-	t.Setenv("DIU_COLOR", "never")
-	config := setupTestHomeConfig(t)
-	store := openTestStore(t, config)
-	updateTestPackage(t, store, &core.PackageInfo{Name: "typescript", Tool: core.ToolNPM})
-	closeTestStore(t, store)
-
-	input := "u\nbad\nu\n1\nwrong\ninvalid\nq\n"
-	var runErr error
-	var output string
-	withStdin(t, input, func() {
-		output = captureStderr(t, func() {
-			canUninstall := true
-			runErr = runPackageBrowser(canUninstall)
-		})
-	})
-	if runErr != nil {
-		t.Fatalf("runPackageBrowser failed: %v", runErr)
-	}
-	for _, text := range []string{"invalid selection: bad", "uninstall cancelled", "invalid selection: invalid"} {
-		if !strings.Contains(output, text) {
-			t.Fatalf("browser output = %q, want %q", output, text)
-		}
-	}
 }
 
 func TestUninstallByNameNotFound(t *testing.T) {
@@ -1259,7 +1362,6 @@ func assertManagePackagesDryRun(t *testing.T) {
 func TestPackageAndFormattingHelpers(t *testing.T) {
 	packages := formattingPackageFixtures()
 	assertPackageSortsByUsage(t, packages)
-	assertPackageSelection(t, packages)
 	assertFormatLastUsedNever(t)
 	assertPackageDetailOutput(t)
 }
@@ -1278,19 +1380,6 @@ func assertPackageSortsByUsage(t *testing.T, packages []*core.PackageInfo) {
 	sortPackages(packages)
 	if packages[0].Name != "high" {
 		t.Fatalf("sortPackages placed %q first, want high", packages[0].Name)
-	}
-}
-
-func assertPackageSelection(t *testing.T, packages []*core.PackageInfo) {
-	t.Helper()
-
-	pkg, err := packageBySelection(packages, 0, "2")
-	selectedLow := err == nil && pkg.Name == "low"
-	if !selectedLow {
-		t.Fatalf("packageBySelection = %#v, %v; want low", pkg, err)
-	}
-	if _, err := packageBySelection(packages, 0, "abc"); err == nil {
-		t.Fatal("Expected invalid selection to fail")
 	}
 }
 
@@ -1509,8 +1598,8 @@ func assertBrowserScreenShowsUninstall(t *testing.T, pkg *core.PackageInfo) {
 	t.Helper()
 
 	browserOutput := captureStderr(t, func() {
-		allowUninstall := true
-		printBrowserScreen([]*core.PackageInfo{pkg}, 0, "j", allowUninstall, nil)
+		browser := packageBrowser{canUninstall: true, search: "j"}
+		browser.printScreen([]*core.PackageInfo{pkg})
 	})
 	hasTitle := strings.Contains(browserOutput, "DIU Packages")
 	hasUninstallHelp := strings.Contains(browserOutput, "u uninstall")

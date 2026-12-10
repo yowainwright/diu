@@ -85,6 +85,31 @@ func TestRootCommandNoArgsPrintsUsage(t *testing.T) {
 	}
 }
 
+func TestDefaultCommandOpensManageBrowser(t *testing.T) {
+	setupTestHomeConfig(t)
+	withStdin(t, "q\n", func() {
+		output := captureStderr(t, func() {
+			isInteractive := true
+			if err := runDefaultCommand(newRootCommand(), isInteractive); err != nil {
+				t.Fatal(err)
+			}
+		})
+		assertOutputContains(t, output, "DIU Packages")
+		assertOutputContains(t, output, "u uninstall")
+	})
+}
+
+func TestDefaultCommandNonterminalPrintsUsage(t *testing.T) {
+	var output bytes.Buffer
+	root := newRootCommand()
+	root.Output = &output
+	isInteractive := false
+	if err := runDefaultCommand(root, isInteractive); err != nil {
+		t.Fatal(err)
+	}
+	assertOutputContains(t, output.String(), "Usage: diu")
+}
+
 func TestRootCommandUnknownPrintsUsageToStderr(t *testing.T) {
 	var stderr bytes.Buffer
 	root := newRootCommand()
