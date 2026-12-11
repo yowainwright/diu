@@ -351,6 +351,14 @@ func runRootCommand(cmd *command, args []string) error {
 		cmd.PrintErrorUsage()
 		return fmt.Errorf("unknown command: %s", args[0])
 	}
+	return runDefaultCommand(cmd, shouldUseInteractive(cmd, args))
+}
+
+func runDefaultCommand(cmd *command, isInteractive bool) error {
+	if isInteractive {
+		canUninstall := true
+		return runPackageBrowser(canUninstall)
+	}
 	cmd.PrintUsage()
 	return nil
 }

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/yowainwright/diu/internal/core"
 	"github.com/yowainwright/diu/internal/dx"
@@ -460,12 +461,10 @@ func runPackageBrowser(canUninstall bool) error {
 	}
 	out := cliOutput()
 	reader := bufio.NewReader(out.Stdin())
-	prompt := dx.NewPrompter(reader, out.Stderr())
 	browser := packageBrowser{
 		packages:     packages,
 		dependents:   dependents,
 		reader:       reader,
-		prompt:       prompt,
 		canUninstall: canUninstall,
 	}
 	return browser.run()
@@ -475,15 +474,71 @@ type packageBrowser struct {
 	packages     []*core.PackageInfo
 	dependents   map[string][]string
 	reader       *bufio.Reader
-	prompt       *dx.Prompter
+	terminal     *browserTerminal
 	search       string
+	draftSearch  []rune
+	isSearching  bool
 	offset       int
+	selection    int
+	detail       *core.PackageInfo
+	notice       string
 	canUninstall bool
 }
 
-func (b *packageBrowser) run() error {
+func (b *packageBrowser) run() (err error) {
+	if err := b.start(); err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, b.close()) }()
+	return b.runSteps()
+}
+
+func (b *packageBrowser) start() error {
+	terminal, err := startBrowserTerminal()
+	if err != nil {
+		return err
+	}
+	b.terminal = terminal
+	return b.activate()
+}
+
+func (b *packageBrowser) activate() error {
+	if b.terminal == nil {
+		return nil
+	}
+	b.reader = bufio.NewReader(b.terminal)
+	_, err := fmt.Fprint(cliOutput().Stderr(), "\x1b[?1049h")
+	if err != nil {
+		return errors.Join(err, b.close())
+	}
+	return nil
+}
+
+func (b *packageBrowser) resume() error {
+	if err := b.terminal.resume(); err != nil {
+		return err
+	}
+	if err := b.terminal.discardInput(); err != nil {
+		return err
+	}
+	return b.activate()
+}
+
+func (b *packageBrowser) close() error {
+	if b.terminal == nil {
+		return nil
+	}
+	_, screenErr := fmt.Fprint(cliOutput().Stderr(), "\x1b[?1049l")
+	return errors.Join(screenErr, b.terminal.restore())
+}
+
+func (b *packageBrowser) runSteps() error {
 	for {
 		done, err := b.runStep()
+		isFinished := errors.Is(err, io.EOF) || errors.Is(err, context.Canceled)
+		if isFinished {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -498,9 +553,11 @@ func (b *packageBrowser) runStep() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	b.resetOffset(filtered)
-	printBrowserScreen(filtered, b.offset, b.search, b.canUninstall, b.dependents)
-	input, err := b.prompt.Input("Action")
+	b.moveSelection(0, len(filtered))
+	if err := b.render(filtered); err != nil {
+		return false, err
+	}
+	input, err := readBrowserKey(b.reader)
 	if err != nil {
 		return false, err
 	}
@@ -516,79 +573,111 @@ func (b *packageBrowser) filteredPackages() ([]*core.PackageInfo, error) {
 	return filtered, nil
 }
 
-func (b *packageBrowser) resetOffset(filtered []*core.PackageInfo) {
-	if b.offset >= len(filtered) {
-		b.offset = 0
-	}
+func (b *packageBrowser) moveSelection(delta, count int) {
+	b.selection = max(0, min(b.selection+delta, count-1))
+	b.offset = b.selection / defaultPageSize * defaultPageSize
 }
 
 func (b *packageBrowser) handleInput(input string, filtered []*core.PackageInfo) (bool, error) {
+	if input == "quit" {
+		return true, nil
+	}
+	if b.isSearching {
+		return false, b.handleSearch(input)
+	}
+	b.detail = nil
+	b.notice = ""
+	return b.handleBrowserKey(input, filtered)
+}
+
+func (b *packageBrowser) handleBrowserKey(input string, filtered []*core.PackageInfo) (bool, error) {
 	switch input {
 	case actionQuit:
 		return true, nil
-	case actionNext:
-		b.next(filtered)
-	case actionPrevious:
-		b.previous()
+	case "up", "down", "pageup", "pagedown", actionNext, actionPrevious:
+		b.navigate(input, len(filtered))
 	case actionSearch:
-		return false, b.updateSearch()
+		b.isSearching = true
+		b.draftSearch = nil
 	case actionUninstall:
 		return false, b.uninstall(filtered)
-	default:
-		b.showDetails(filtered, input)
+	case "enter":
+		b.detail = b.selectedPackage(filtered)
 	}
 	return false, nil
 }
 
-func (b *packageBrowser) next(filtered []*core.PackageInfo) {
-	if b.offset+defaultPageSize < len(filtered) {
-		b.offset += defaultPageSize
+func (b *packageBrowser) navigate(key string, count int) {
+	switch key {
+	case "up":
+		b.moveSelection(-1, count)
+	case "down":
+		b.moveSelection(1, count)
+	case "pageup", actionPrevious:
+		b.moveSelection(-defaultPageSize, count)
+	case "pagedown", actionNext:
+		b.moveSelection(defaultPageSize, count)
 	}
 }
 
-func (b *packageBrowser) previous() {
-	b.offset -= defaultPageSize
-	if b.offset < 0 {
-		b.offset = 0
+func (b *packageBrowser) handleSearch(key string) error {
+	switch key {
+	case "escape":
+		b.isSearching = false
+	case "enter":
+		b.search = string(b.draftSearch)
+		b.selection, b.offset = 0, 0
+		b.isSearching = false
+	case "backspace":
+		b.draftSearch = b.draftSearch[:max(0, len(b.draftSearch)-1)]
+	default:
+		if utf8.RuneCountInString(key) == 1 {
+			b.draftSearch = append(b.draftSearch, []rune(key)...)
+		}
 	}
-}
-
-func (b *packageBrowser) updateSearch() error {
-	search, err := b.prompt.Input("Search")
-	if err != nil {
-		return err
-	}
-	b.search = search
-	b.offset = 0
 	return nil
+}
+
+func (b *packageBrowser) selectedPackage(filtered []*core.PackageInfo) *core.PackageInfo {
+	if b.selection >= len(filtered) {
+		return nil
+	}
+	return filtered[b.selection]
 }
 
 func (b *packageBrowser) uninstall(filtered []*core.PackageInfo) error {
 	if !b.canUninstall {
 		return nil
 	}
-	selection, err := b.prompt.Input("Package number")
-	if err != nil {
+	pkg := b.selectedPackage(filtered)
+	if pkg == nil {
+		return nil
+	}
+	if err := b.confirmUninstall(pkg); err != nil {
 		return err
-	}
-	pkg, ok := selectedPackage(filtered, b.offset, selection)
-	if !ok {
-		return nil
-	}
-	if err := confirmAndUninstall(b.reader, pkg); err != nil {
-		cliOutput().Status(dx.Error, err.Error())
-		return nil
 	}
 	return b.reloadPackages()
 }
 
-func selectedPackage(packages []*core.PackageInfo, offset int, selection string) (*core.PackageInfo, bool) {
-	pkg, err := packageBySelection(packages, offset, selection)
-	if err != nil {
-		cliOutput().Status(dx.Error, err.Error())
-		return nil, false
+func (b *packageBrowser) confirmUninstall(pkg *core.PackageInfo) error {
+	if err := b.close(); err != nil {
+		return err
 	}
-	return pkg, true
+	if b.terminal != nil {
+		b.reader = bufio.NewReader(cliOutput().Stdin())
+	}
+	uninstallErr := confirmAndUninstall(b.reader, pkg)
+	if errors.Is(uninstallErr, io.EOF) {
+		return uninstallErr
+	}
+	if err := b.resume(); err != nil {
+		return errors.Join(uninstallErr, err)
+	}
+	b.notice = fmt.Sprintf("%s uninstalled", pkg.Name)
+	if uninstallErr != nil {
+		b.notice = uninstallErr.Error()
+	}
+	return nil
 }
 
 func (b *packageBrowser) reloadPackages() error {
@@ -601,46 +690,79 @@ func (b *packageBrowser) reloadPackages() error {
 	return nil
 }
 
-func (b *packageBrowser) showDetails(filtered []*core.PackageInfo, input string) {
-	pkg, ok := selectedPackage(filtered, b.offset, input)
-	if !ok {
-		return
+func (b *packageBrowser) render(filtered []*core.PackageInfo) error {
+	if b.terminal != nil {
+		if _, err := fmt.Fprint(cliOutput().Stderr(), "\x1b[H\x1b[2J"); err != nil {
+			return err
+		}
 	}
-	printPackageDetail(pkg, b.dependents)
+	if b.detail != nil {
+		printPackageDetail(b.detail, b.dependents)
+		cliOutput().UILine("Esc back  q quit")
+		return nil
+	}
+	b.printScreen(filtered)
+	return nil
 }
 
-func printBrowserScreen(packages []*core.PackageInfo, offset int, search string, canUninstall bool, dependents map[string][]string) {
+func (b *packageBrowser) printScreen(packages []*core.PackageInfo) {
 	out := cliOutput()
 	out.UILine()
 	out.UILine(out.UIStyle(dx.Highlight, "DIU Packages"))
-	if search != "" {
-		out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Search:"), search)
+	if b.search != "" {
+		out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Search:"), b.search)
 	}
-	printBrowserPackages(out, packages, offset, dependents)
-	printBrowserActions(out, canUninstall)
+	b.printPackages(out, packages)
+	if b.notice != "" {
+		out.UILine(b.notice)
+	}
+	if b.isSearching {
+		out.UIPrintf("/ %s\nEnter apply  Esc cancel\n", string(b.draftSearch))
+		return
+	}
+	printBrowserActions(out, b.canUninstall)
 }
 
-func printBrowserPackages(out *dx.Out, packages []*core.PackageInfo, offset int, dependents map[string][]string) {
+func (b *packageBrowser) printPackages(out *dx.Out, packages []*core.PackageInfo) {
 	if len(packages) == 0 {
 		out.UILine(out.UIStyle(dx.Info, "No packages found"))
 		return
 	}
-	end := offset + defaultPageSize
-	if end > len(packages) {
-		end = len(packages)
+	end := min(b.offset+defaultPageSize, len(packages))
+	page := packages[b.offset:end]
+	widths := packageColumnWidths(page, b.offset, b.dependents)
+	writePackageHeader(out.Stderr(), widths)
+	for index, pkg := range page {
+		out.UILine(b.packageRow(out.Stderr(), pkg, index, widths))
 	}
-	writePackageTable(out.Stderr(), packages[offset:end], offset, dependents)
+}
+
+func (b *packageBrowser) packageRow(writer io.Writer, pkg *core.PackageInfo, index int, widths []int) string {
+	required := b.dependents[pkg.Tool+"/"+pkg.Name]
+	values := packageRowValues(pkg, b.offset+index+1, required)
+	values[0] = ""
+	if b.offset+index == b.selection {
+		values[0] = ">"
+	}
+	values[5] = packageDescription(pkg, widths[5], writer)
+	return styledPackageRow(writer, widths, values, pkg.UsageCount)
 }
 
 func printBrowserActions(out *dx.Out, canUninstall bool) {
-	actions := []string{browserAction(out, "[number]", "details", dx.Accent)}
+	actions := []string{
+		browserAction(out, "↑/↓", "select", dx.Accent),
+		browserAction(out, "PgUp/PgDn", "page", dx.Accent),
+		browserAction(out, "Enter", "details", dx.Accent),
+	}
+	out.UILine()
+	out.UILine(strings.Join(actions, "  "))
+	actions = nil
 	if canUninstall {
 		actions = append(actions, browserAction(out, "u", "uninstall", dx.Warning))
 	}
-	for _, action := range [][2]string{{"/", "search"}, {"n", "next"}, {"p", "previous"}, {"q", "quit"}} {
+	for _, action := range [][2]string{{"/", "search"}, {"q", "quit"}} {
 		actions = append(actions, browserAction(out, action[0], action[1], dx.Accent))
 	}
-	out.UILine()
 	out.UILine(strings.Join(actions, "  "))
 }
 
@@ -652,12 +774,16 @@ func browserAction(out *dx.Out, key, label string, tone dx.Tone) string {
 
 func writePackageTable(writer io.Writer, packages []*core.PackageInfo, offset int, dependents map[string][]string) {
 	widths := packageColumnWidths(packages, offset, dependents)
-	usesHeader := fmt.Sprintf("%*s", widths[2], "uses")
-	header := dx.Row(widths, "", "package", usesHeader, "last used", "required by", "description")
-	_, _ = fmt.Fprintln(writer, dx.Paint(writer, dx.Muted, header))
+	writePackageHeader(writer, widths)
 	for _, row := range packageRows(packages, offset, dependents, writer) {
 		_, _ = fmt.Fprintln(writer, row)
 	}
+}
+
+func writePackageHeader(writer io.Writer, widths []int) {
+	usesHeader := fmt.Sprintf("%*s", widths[2], "uses")
+	header := dx.Row(widths, "", "package", usesHeader, "last used", "required by", "description")
+	_, _ = fmt.Fprintln(writer, dx.Paint(writer, dx.Muted, header))
 }
 
 func packageRows(packages []*core.PackageInfo, offset int, dependents map[string][]string, writer io.Writer) []string {
@@ -795,21 +921,6 @@ func packageText(text string) string {
 		return "—"
 	}
 	return text
-}
-
-func packageBySelection(packages []*core.PackageInfo, offset int, input string) (*core.PackageInfo, error) {
-	selection, err := strconv.Atoi(strings.TrimSpace(input))
-	if err != nil {
-		return nil, fmt.Errorf("invalid selection: %s", input)
-	}
-	index := selection - 1
-	if index < 0 {
-		return nil, fmt.Errorf("selection out of range: %d", selection)
-	}
-	if index >= len(packages) {
-		return nil, fmt.Errorf("selection out of range: %d", selection)
-	}
-	return packages[index], nil
 }
 
 func confirmAndUninstall(reader *bufio.Reader, pkg *core.PackageInfo) error {
