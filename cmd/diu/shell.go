@@ -22,7 +22,7 @@ const (
 const zshPreexecHook = `_diu_load_maps() {
     if [[ ! -r "$_DIU_INTEGRATION_FILE" ]]; then
         add-zsh-hook -d preexec _diu_preexec 2>/dev/null || true
-        unset _DIU_TOOL_MAP _DIU_PACKAGE_MAP _DIU_EXECUTABLE_MAP _DIU_KREW_PATH_MAP _DIU_KREW_KUBECTL_MAP _DIU_KREW_BUILTIN_MAP
+        unset _DIU_TOOL_MAP _DIU_PACKAGE_MAP _DIU_EXECUTABLE_MAP _DIU_PATH_MAP _DIU_KREW_PATH_MAP _DIU_KREW_KUBECTL_MAP _DIU_KREW_BUILTIN_MAP
         return 1
     fi
     typeset -gi _DIU_IN_PREEXEC=1
@@ -31,7 +31,12 @@ const zshPreexecHook = `_diu_load_maps() {
 }
 _diu_skip_pending_word() {
     if (( skip_exec_argument )); then skip_exec_argument=0; return 0; fi
-    if (( skip_prefix_argument )); then skip_prefix_argument=0; return 0; fi
+    if (( skip_prefix_argument )); then
+        if (( env_unset_argument )) && [[ "${(Q)1}" == PATH ]]; then path_resolution=unknown; fi
+        skip_prefix_argument=0
+        env_unset_argument=0
+        return 0
+    fi
     if (( skip_redirection_target )); then skip_redirection_target=0; return 0; fi
     return 1
 }
@@ -50,7 +55,7 @@ _diu_skip_redirection() {
 }
 _diu_skip_control_header() {
     if (( loop_header )); then
-        if [[ "$1" == do ]]; then loop_header=0; command_position=1; has_assignments=0; fi
+        if [[ "$1" == do ]]; then loop_header=0; _diu_reset_command; fi
         return 0
     fi
     if (( case_pattern )); then
@@ -60,8 +65,7 @@ _diu_skip_control_header() {
             command_position=0
         elif [[ "$1" == ')' ]]; then
             case_pattern=0
-            command_position=1
-            has_assignments=0
+            _diu_reset_command
         fi
         return 0
     fi
@@ -71,12 +75,29 @@ _diu_skip_control_header() {
     fi
     return 1
 }
+_diu_reset_command() {
+    if (( command_position && path_assigned && ! exec_prefix )) && [[ -z "$command_prefix" ]]; then
+        inherited_path_unknown=1
+    fi
+    command_position=1
+    command_prefix=""
+    command_lookup=0
+    exec_prefix=0
+    prefix_options_ended=0
+    has_assignments=0
+    path_assigned=0
+    path_resolution=ambient
+    (( inherited_path_unknown )) && path_resolution=unknown
+    lookup_path=""
+    lookup_context_unknown=0
+}
 _diu_skip_reserved_word() {
     case "$1" in
         ';;'|';&'|';;&')
-            if (( case_depth )); then case_pattern=1; command_position=0; else command_position=1; fi
-            command_prefix=""; command_lookup=0; exec_prefix=0; has_assignments=0; return 0 ;;
-        ';'|'&&'|'||'|'|'|'|&'|'&'|'('|')') command_position=1; command_prefix=""; command_lookup=0; exec_prefix=0; has_assignments=0; return 0 ;;
+            _diu_reset_command
+            if (( case_depth )); then case_pattern=1; command_position=0; fi
+            return 0 ;;
+        ';'|'&&'|'||'|'|'|'|&'|'&'|'('|')') _diu_reset_command; return 0 ;;
     esac
     if [[ "$1" == esac ]] && (( case_depth )); then
         (( case_depth-- ))
@@ -85,33 +106,53 @@ _diu_skip_reserved_word() {
         command_position=0
         return 0
     fi
-    (( command_position )) || return 1
+    (( command_position && ! prefix_options_ended )) || return 1
     case "$1" in
-        command|builtin|noglob|nocorrect|time|env|sudo) command_prefix="$1"; return 0 ;;
+        command|builtin|noglob|nocorrect|time) command_prefix="$1"; return 0 ;;
+        env|/usr/bin/env|/bin/env) command_prefix=env; return 0 ;;
+        sudo) command_prefix=sudo; lookup_context_unknown=1; return 0 ;;
         case) (( case_depth++ )); case_header=1; command_position=0; return 0 ;;
         for|select) loop_header=1; command_position=0; return 0 ;;
-        in|if|then|elif|else|while|until|do|!|coproc|'{') has_assignments=0; return 0 ;;
+        in|if|then|elif|else|while|until|do|!|coproc|'{') _diu_reset_command; return 0 ;;
         fi|done|esac|'}') command_position=0; return 0 ;;
     esac
     return 1
 }
 _diu_skip_prefix_option() {
-    (( command_position )) && [[ -n "$command_prefix" ]] || return 1
-    if [[ "$1" == -- ]]; then
-        [[ "$command_prefix" == builtin ]] || command_prefix=""
+    (( command_position && ! prefix_options_ended )) && [[ -n "$command_prefix" ]] || return 1
+    local option="${(Q)1}"
+    if [[ "$option" == -- ]]; then
+        prefix_options_ended=1
         return 0
     fi
-    case "$command_prefix:$1" in
+    if [[ "$command_prefix" == env ]]; then
+        _diu_skip_env_option "$option"
+        return $?
+    fi
+    case "$command_prefix:$option" in
         sudo:-l|sudo:--list|sudo:-v|sudo:--validate|sudo:-V|sudo:--version|sudo:-h|sudo:--help|sudo:-K|sudo:--remove-timestamp)
             command_position=0; command_prefix=""; return 0 ;;
-        env:-u|env:--unset|sudo:-u|sudo:--user|sudo:-g|sudo:--group|sudo:--host|sudo:-p|sudo:--prompt|sudo:-C|sudo:--close-from|sudo:-R|sudo:--chroot|sudo:-D|sudo:--chdir|sudo:-r|sudo:--role|sudo:-t|sudo:--type|sudo:-T|sudo:--command-timeout|sudo:-U|sudo:--other-user)
+        sudo:-u|sudo:--user|sudo:-g|sudo:--group|sudo:--host|sudo:-p|sudo:--prompt|sudo:-C|sudo:--close-from|sudo:-R|sudo:--chroot|sudo:-D|sudo:--chdir|sudo:-r|sudo:--role|sudo:-t|sudo:--type|sudo:-T|sudo:--command-timeout|sudo:-U|sudo:--other-user)
             skip_prefix_argument=1; return 0 ;;
         command:-*v*|command:-*V*) command_lookup=1; return 0 ;;
-        command:-*|env:-*|sudo:-*|builtin:-*) return 0 ;;
+        command:-p) path_resolution=unknown; return 0 ;;
+        command:-*|sudo:-*|builtin:-*) return 0 ;;
+    esac
+    return 1
+}
+_diu_skip_env_option() {
+    case "$1" in
+        -u|--unset) skip_prefix_argument=1; env_unset_argument=1; return 0 ;;
+        -i|--ignore-environment|-|-uPATH|--unset=PATH) path_resolution=unknown; return 0 ;;
+        -C|--chdir) skip_prefix_argument=1; lookup_context_unknown=1; return 0 ;;
+        -S*|--split-string|--split-string=*) command_position=0; return 0 ;;
+        -u?*|--unset=*|-v|--debug) return 0 ;;
+        -*) lookup_context_unknown=1; return 0 ;;
     esac
     return 1
 }
 _diu_skip_exec_option() {
+    (( prefix_options_ended )) && return 1
     case "$1" in
         exec) if (( command_position )); then exec_prefix=1; return 0; fi ;;
         --) if (( exec_prefix )); then exec_prefix=0; return 0; fi ;;
@@ -139,17 +180,27 @@ _diu_prune_recorders() {
     done
     _DIU_RECORDER_PIDS=("${active[@]}")
 }
+_diu_executable_path() {
+    if [[ "$1" == */* ]]; then
+        [[ -x "$1" && ! -d "$1" ]] || return 1
+        print -r -- "$1"
+        return
+    fi
+    if [[ "$path_resolution" == literal ]]; then
+        local PATH="$lookup_path"
+    fi
+    case "$2" in
+        command|env|sudo|exec) ;;
+        *) case "$(builtin whence -w -- "$1")" in
+            "$1: command"|"$1: hashed"|"$1: function") ;;
+            *) return 1 ;;
+        esac ;;
+    esac
+    builtin whence -p -- "$1"
+}
 _diu_record_unmapped() {
     (( ${#_DIU_RECORDER_PIDS} < _DIU_RECORDER_LIMIT )) || return 0
-    [[ "${1:t}" == diu ]] && return 0
-    local lookup=-w
-    case "$2" in command|env|sudo|exec) lookup=-wp ;; esac
-    case "$(builtin whence "$lookup" -- "$1")" in
-        "$1: command"|"$1: hashed") ;;
-        "$1: function") builtin whence -p -- "$1" >/dev/null || return 0 ;;
-        *) return 0 ;;
-    esac
-    "$diu_binary" record --background "--executable=${1:t}" </dev/null >/dev/null 2>&1 &!
+    "$diu_binary" record --background "--executable=$1" "--executable-path=$2" </dev/null >/dev/null 2>&1 &!
     _DIU_RECORDER_PIDS+=("$!")
 }
 _diu_krew_candidates() {
@@ -180,7 +231,8 @@ _diu_emit_krew_candidate() {
     _diu_emit_record "${_DIU_TOOL_MAP[$candidate]}" "${_DIU_PACKAGE_MAP[$candidate]}" "${_DIU_EXECUTABLE_MAP[$candidate]}"
 }
 _diu_record_krew_plugin() {
-    (( has_assignments )) && return 1
+    (( has_assignments || lookup_context_unknown )) && return 1
+    [[ "$path_resolution" == ambient ]] || return 1
     [[ "$prefix" != env && "$prefix" != sudo ]] || return 1
     local dispatcher="$1" first_command="" resolved
     local -a candidates=()
@@ -200,8 +252,8 @@ _diu_record_krew_plugin() {
 }
 _diu_record_command() {
     (( command_position )) || return 1
-    if [[ "$1" == *=* ]]; then has_assignments=1; return 1; fi
-    local word="${(Q)1}" tool package executable
+    if [[ "$1" == *=* ]]; then _diu_note_assignment "$1"; return 1; fi
+    local word="${(Q)1}"
     [[ "$1" == '~/'* ]] && word="$HOME/${word#\~/}"
     local invocation="$word" prefix="$command_prefix"
     (( exec_prefix )) && prefix=exec
@@ -217,19 +269,64 @@ _diu_record_command() {
     if [[ "$word" == kubectl ]]; then
         _diu_record_krew_plugin "$invocation" && return 0
     fi
-    tool="${_DIU_TOOL_MAP[$word]-}"
-    if [[ -z "$tool" ]]; then
-        _diu_record_unmapped "$invocation" "$prefix"
-        return 0
+    _diu_record_resolved "$invocation" "$prefix" "$word"
+}
+_diu_note_assignment() {
+    has_assignments=1
+    local assignment="$1"
+    [[ "$command_prefix" == env ]] && assignment="${(Q)1}"
+    case "$assignment" in
+        PATH=*) path_assigned=1; _diu_set_lookup_path "$1" ;;
+        PATH+=*|path=*|path+=*) path_assigned=1; path_resolution=unknown ;;
+    esac
+}
+_diu_set_lookup_path() {
+    local assignment="${(Q)1}"
+    if ! _diu_is_literal_word "$1" || [[ "$assignment" == PATH==* ]]; then
+        path_resolution=unknown
+        return
     fi
-    package="${_DIU_PACKAGE_MAP[$word]}"
-    executable="${_DIU_EXECUTABLE_MAP[$word]}"
-    _diu_emit_record "$tool" "$package" "$executable"
+    lookup_path="${assignment#PATH=}"
+    path_resolution=literal
+}
+_diu_is_literal_word() {
+    case "$1" in
+        *'$'*|*$'\x60'*|*'~'*|*'*'*|*'?'*|*'['*|*'{'*|*'('*|*')'*) return 1 ;;
+    esac
+    return 0
+}
+_diu_record_resolved() {
+    (( ${#_DIU_RECORDER_PIDS} < _DIU_RECORDER_LIMIT )) || return 0
+    [[ "$3" != diu ]] || return 0
+    local resolved key="$3"
+    if (( lookup_context_unknown )) || [[ "$path_resolution" == unknown && "$1" != */* ]]; then
+        _diu_record_uncertain "$1" "$2" "$3"
+        return
+    fi
+    resolved="$(_diu_executable_path "$1" "$2")" || return 0
+    resolved="${resolved:A}"
+    [[ "${_DIU_PATH_MAP[$key]-}" == "$resolved" ]] || key="$resolved"
+    if [[ -n "${_DIU_TOOL_MAP[$key]-}" ]]; then
+        _diu_emit_record "${_DIU_TOOL_MAP[$key]}" "${_DIU_PACKAGE_MAP[$key]}" "${_DIU_EXECUTABLE_MAP[$key]}"
+        return
+    fi
+    _diu_record_unmapped "$3" "$resolved"
+}
+_diu_record_uncertain() {
+    [[ -n "$3" ]] && _diu_is_literal_word "$1" || return 0
+    case "$2" in
+        command|env|sudo|exec) ;;
+        *) case "$(builtin whence -w -- "$1")" in
+            "$1: builtin"|"$1: reserved") return 0 ;;
+        esac ;;
+    esac
+    _diu_record_unmapped "$3" ""
 }
 _diu_parse_submitted() {
-    local word
+    local word path_resolution=ambient lookup_path=""
     local -a submitted_words=("${(@z)submitted}")
-    local -i word_index=0 has_assignments=0
+    local -i word_index=0 has_assignments=0 path_assigned=0 inherited_path_unknown=0
+    local -i env_unset_argument=0 prefix_options_ended=0 lookup_context_unknown=0
     for word in "${submitted_words[@]}"; do
         (( word_index++ ))
         _diu_skip_pending_word "$word" && continue
@@ -288,7 +385,7 @@ func refreshZshShellIntegration(config *core.Config) error {
 }
 
 func writeZshShellIntegration(config *core.Config) error {
-	targets := discoverExecutables(config)
+	targets, _ := discoverExecutableTargets(config)
 	path := zshIntegrationPath(config)
 	contents, err := renderZshIntegration(targets, path)
 	if err != nil {
@@ -343,8 +440,8 @@ func renderZshIntegration(targets []executableTarget, integrationPath string) (s
 	source.WriteString("(( ${+_DIU_IN_PREEXEC} )) || typeset -gi _DIU_IN_PREEXEC=0\n")
 	source.WriteString("(( ${+_DIU_RECORDER_PIDS} )) || typeset -ga _DIU_RECORDER_PIDS=()\n")
 	fmt.Fprintf(&source, "typeset -gi _DIU_RECORDER_LIMIT=%d\n", core.MaxRecorderWorkers)
-	source.WriteString("typeset -gA _DIU_TOOL_MAP _DIU_PACKAGE_MAP _DIU_EXECUTABLE_MAP\n")
-	source.WriteString("_DIU_TOOL_MAP=() _DIU_PACKAGE_MAP=() _DIU_EXECUTABLE_MAP=()\n")
+	source.WriteString("typeset -gA _DIU_TOOL_MAP _DIU_PACKAGE_MAP _DIU_EXECUTABLE_MAP _DIU_PATH_MAP\n")
+	source.WriteString("_DIU_TOOL_MAP=() _DIU_PACKAGE_MAP=() _DIU_EXECUTABLE_MAP=() _DIU_PATH_MAP=()\n")
 	source.WriteString("typeset -gA _DIU_KREW_PATH_MAP _DIU_KREW_KUBECTL_MAP _DIU_KREW_BUILTIN_MAP\n")
 	source.WriteString("_DIU_KREW_PATH_MAP=() _DIU_KREW_KUBECTL_MAP=() _DIU_KREW_BUILTIN_MAP=()\n")
 	for _, target := range targets {
@@ -357,14 +454,25 @@ func renderZshIntegration(targets []executableTarget, integrationPath string) (s
 }
 
 func appendZshExecutableMaps(source *strings.Builder, target executableTarget) error {
+	if target.isShadowed {
+		return appendZshTargetMaps(source, target, resolvedExecutablePath(target.OriginalPath))
+	}
 	appendKrewDispatchMaps(source, target)
+	if target.OriginalPath != "" {
+		path := resolvedExecutablePath(target.OriginalPath)
+		fmt.Fprintf(source, "_DIU_PATH_MAP+=(%s %s)\n", zshSingleQuote(target.Name), zshSingleQuote(path))
+	}
+	return appendZshTargetMaps(source, target, target.Name)
+}
+
+func appendZshTargetMaps(source *strings.Builder, target executableTarget, key string) error {
 	fields := []zshMapField{
 		{mapName: "_DIU_TOOL_MAP", value: target.Tool},
 		{mapName: "_DIU_PACKAGE_MAP", value: target.Package},
 		{mapName: "_DIU_EXECUTABLE_MAP", value: target.Name},
 	}
 	for _, field := range fields {
-		if err := appendZshMapEntry(source, field.mapName, target.Name, field.value); err != nil {
+		if err := appendZshMapEntry(source, field.mapName, key, field.value); err != nil {
 			return err
 		}
 	}

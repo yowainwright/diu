@@ -3,9 +3,11 @@
 package e2e
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,8 +27,7 @@ func TestCLIPipxUninstallPreservesOtherInstallAndHistory(t *testing.T) {
 	historyPath := storage.ExecutionLogPath(f.config.Storage.JSONFile)
 	history := readCLIFile(t, historyPath)
 	assertCLIPipxUninstallPreviewAndFailure(t, f)
-	result := f.cli(t, "manage", "--uninstall", "px-tools@dev", "--tool", "pipx", "--yes")
-	assertCLIExit(t, result, 0)
+	assertCLIInteractiveRemoval(t, f, "px-tools@dev", "px-tools@dev uninstalled")
 	assertCLIFile(t, filepath.Join(f.home, "pipx-uninstall-args"), "uninstall\npx-tools@dev\n")
 	assertCLIPipxUninstalled(t, f)
 	assertCLIFile(t, historyPath, history)
@@ -34,15 +35,11 @@ func TestCLIPipxUninstallPreservesOtherInstallAndHistory(t *testing.T) {
 
 func assertCLIPipxUninstallPreviewAndFailure(t *testing.T, f *cliFixture) {
 	t.Helper()
-	preview := f.cli(t, "manage", "--uninstall", "px-tools@dev", "--tool", "pipx", "--dry-run")
-	assertCLIExit(t, preview, 0)
-	if !strings.Contains(preview.stdout, "pipx uninstall px-tools@dev") {
-		t.Fatalf("unexpected pipx preview: %q", preview.stdout)
-	}
+	assertCLIRemovalNeedsConfirmation(t, f, "px-tools@dev", "pipx")
 	assertCLIMissing(t, filepath.Join(f.home, "pipx-uninstall-args"))
 	failed := filepath.Join(f.home, "pipx-uninstall-failed")
 	writeCLIFile(t, failed, "", 0o600)
-	assertCLIExit(t, f.cli(t, "manage", "--uninstall", "px-tools@dev", "--tool", "pipx", "--yes"), 7)
+	assertCLIInteractiveRemoval(t, f, "px-tools@dev", "exit code 7")
 	assertCLIRecordedToolUse(t, f, "pipx", "px-tools@dev", 1)
 	if err := os.Remove(failed); err != nil {
 		t.Fatal(err)
@@ -71,16 +68,15 @@ func TestCLICargoUninstall(t *testing.T) {
 	assertCLICargoLaunches(t, f)
 	historyPath := storage.ExecutionLogPath(f.config.Storage.JSONFile)
 	history := readCLIFile(t, historyPath)
-	preview := f.cli(t, "manage", "--uninstall", "ripgrep", "--tool", "cargo", "--dry-run")
-	assertCLIExit(t, preview, 0)
+	assertCLIRemovalNeedsConfirmation(t, f, "ripgrep", "cargo")
 	assertCLIMissing(t, filepath.Join(f.home, "cargo-uninstall-args"))
 	writeCLIFile(t, filepath.Join(f.home, "cargo-uninstall-failed"), "", 0o600)
-	assertCLIExit(t, f.cli(t, "manage", "--uninstall", "ripgrep", "--tool", "cargo", "--yes"), 7)
+	assertCLIInteractiveRemoval(t, f, "ripgrep", "exit code 7")
 	assertCLIRecordedToolUse(t, f, "cargo", "ripgrep", 1)
 	if err := os.Remove(filepath.Join(f.home, "cargo-uninstall-failed")); err != nil {
 		t.Fatal(err)
 	}
-	assertCLIExit(t, f.cli(t, "manage", "--uninstall", "ripgrep", "--tool", "cargo", "--yes"), 0)
+	assertCLIInteractiveRemoval(t, f, "ripgrep", "ripgrep uninstalled")
 	assertCLICargoUninstalled(t, f)
 	assertCLIFile(t, historyPath, history)
 }
@@ -92,7 +88,7 @@ func TestCLIKrewUninstallPreservesOtherPluginsAndHistory(t *testing.T) {
 	historyPath := storage.ExecutionLogPath(f.config.Storage.JSONFile)
 	history := readCLIFile(t, historyPath)
 	assertCLIKrewUninstallPreviewAndFailure(t, f)
-	assertCLIExit(t, f.cli(t, "manage", "--uninstall", "ctx", "--tool", "krew", "--yes"), 0)
+	assertCLIInteractiveRemoval(t, f, "ctx", "ctx uninstalled")
 	assertCLIFile(t, filepath.Join(f.home, "krew-uninstall-args"), "uninstall\nctx\n")
 	assertCLIMissing(t, filepath.Join(f.home, "krew root", "receipts", "ctx.yaml"))
 	assertCLIFile(t, filepath.Join(f.home, "krew root", "store", "view-secret", "v1.2.3", "plugin"), "#!/bin/sh\nexit 0\n")
@@ -103,22 +99,18 @@ func TestCLIKrewUninstallBypassesLongerPlugin(t *testing.T) {
 	f := newCLIKrewFixture(t)
 	f.setup(t)
 	writeCLIFile(t, filepath.Join(f.bin, "kubectl-krew-uninstall"), krewUninstallShadowScript, 0o700)
-	assertCLIExit(t, f.cli(t, "manage", "--uninstall", "ctx", "--tool", "krew", "--yes"), 0)
+	assertCLIInteractiveRemoval(t, f, "ctx", "ctx uninstalled")
 	assertCLIMissing(t, filepath.Join(f.home, "krew root", "receipts", "ctx.yaml"))
 	assertCLIMissing(t, filepath.Join(f.home, "krew-shadow-called"))
 }
 
 func assertCLIKrewUninstallPreviewAndFailure(t *testing.T, f *cliFixture) {
 	t.Helper()
-	preview := f.cli(t, "manage", "--uninstall", "ctx", "--tool", "krew", "--dry-run")
-	assertCLIExit(t, preview, 0)
-	if !strings.Contains(preview.stdout, "kubectl-krew uninstall ctx") {
-		t.Fatalf("unexpected Krew preview: %q", preview.stdout)
-	}
+	assertCLIRemovalNeedsConfirmation(t, f, "ctx", "krew")
 	assertCLIMissing(t, filepath.Join(f.home, "krew-uninstall-args"))
 	marker := filepath.Join(f.home, "krew-uninstall-failed")
 	writeCLIFile(t, marker, "", 0o600)
-	assertCLIExit(t, f.cli(t, "manage", "--uninstall", "ctx", "--tool", "krew", "--yes"), 7)
+	assertCLIInteractiveRemoval(t, f, "ctx", "exit code 7")
 	assertCLIRecordedToolUse(t, f, core.ToolKrew, "ctx", 2)
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
@@ -131,15 +123,14 @@ func assertCLIRealKrewRemoval(t *testing.T, f *cliFixture) {
 	writeCLIFile(t, filepath.Join(f.bin, "kubectl-krew-uninstall"), krewUninstallShadowScript, 0o700)
 	historyPath := storage.ExecutionLogPath(f.config.Storage.JSONFile)
 	history := readCLIFile(t, historyPath)
-	preview := f.cli(t, "manage", "--uninstall", "ctx", "--tool", "krew", "--dry-run")
-	assertCLIExit(t, preview, 0)
+	assertCLIRemovalNeedsConfirmation(t, f, "ctx", "krew")
 	path := filepath.Join(f.home, "krew root", "receipts", "ctx.yaml")
 	receipt := readCLIFile(t, path)
 	writeCLIFile(t, path, "invalid: [yaml", 0o600)
 	assertCLIExit(t, f.cli(t, "manage", "--uninstall", "ctx", "--tool", "krew", "--yes"), 1)
 	assertCLIRecordedToolUse(t, f, core.ToolKrew, "ctx", 2)
 	writeCLIFile(t, path, receipt, 0o600)
-	assertCLIExit(t, f.cli(t, "manage", "--uninstall", "ctx", "--tool", "krew", "--yes"), 0)
+	assertCLIInteractiveRemoval(t, f, "ctx", "ctx uninstalled")
 	assertCLIMissing(t, path)
 	assertCLIFile(t, filepath.Join(f.home, "krew root", "store", "view-secret", "v1.2.3", "plugin"), "#!/bin/sh\nexit 0\n")
 	assertCLIFile(t, historyPath, history)
@@ -178,8 +169,13 @@ func assertCLIGemBlockedRemoval(t *testing.T, f *cliFixture) {
 func assertCLIGemUninstalled(t *testing.T, f *cliFixture) {
 	t.Helper()
 	root := filepath.Join(f.home, "gem home")
-	args := "uninstall\ncli-tools\n--version\n2.0.0\n--install-dir\n" + root + "\n--platform\nruby\n--executables\n--abort-on-dependent\n--no-user-install\n--no-force\n--no-ignore-dependencies\n"
-	assertCLIFile(t, filepath.Join(f.home, "gem-uninstall-args"), args)
+	args := []string{
+		"uninstall", "cli-tools", "--version", "2.0.0", "--install-dir", root,
+		"--platform", "ruby", "--executables", "--abort-on-dependent",
+		"--no-user-install", "--no-force", "--no-ignore-dependencies",
+	}
+	want := strings.Join(args, "\n") + "\n"
+	assertCLIFile(t, filepath.Join(f.home, "gem-uninstall-args"), want)
 	assertCLIMissing(t, filepath.Join(root, "gems", "cli-tools-2.0.0", "bin", "gem-one"))
 	assertCLIFile(t, filepath.Join(root, "gems", "cli-tools-1.0.0", "bin", "gem-one"), "older gem version\n")
 	assertCLIExit(t, f.cli(t, "scan"), 0)
@@ -232,8 +228,7 @@ func assertCLICargoUninstalled(t *testing.T, f *cliFixture) {
 func TestCLICargoUninstallPreservesOtherRoot(t *testing.T) {
 	f := multipleCargoRootsFixture(t)
 	f.setup(t)
-	result := f.cli(t, "manage", "--uninstall", "ripgrep", "--tool", "cargo", "--yes")
-	assertCLIExit(t, result, 0)
+	assertCLIInteractiveRemoval(t, f, "ripgrep", "ripgrep uninstalled")
 	root := filepath.Join(f.home, "cargo-root")
 	want := "uninstall\n--root\n" + root + "\nripgrep@14.1.1\n"
 	assertCLIFile(t, filepath.Join(f.home, "cargo-uninstall-args"), want)
@@ -317,6 +312,73 @@ case "$1" in
     *) exit 2 ;;
 esac
 `
+
+func assertCLIRemovalNeedsConfirmation(t *testing.T, f *cliFixture, name, tool string) {
+	t.Helper()
+	for _, flag := range []string{"--dry-run", "--yes"} {
+		result := f.cli(t, "manage", "--uninstall", name, "--tool", tool, flag)
+		assertCLIExit(t, result, 1)
+		if result.stdout != "" {
+			t.Fatalf("%s printed a command: %q", flag, result.stdout)
+		}
+		if !strings.Contains(result.stderr, "Open diu manage to decide.") {
+			t.Fatalf("%s did not require interactive confirmation: %q", flag, result.stderr)
+		}
+	}
+}
+
+func assertCLIInteractiveRemoval(t *testing.T, f *cliFixture, name, expected string) {
+	t.Helper()
+	cmd, input, output := startCLIManage(t, f)
+	waitCLIText(t, output, "DIU Packages")
+	search := "/" + name + "\x1b[B"
+	writeZshInput(t, input, search)
+	waitCLIText(t, output, "Search: "+name)
+	writeZshInput(t, input, "u")
+	waitCLIText(t, output, "[y/N]")
+	writeZshInput(t, input, "y")
+	waitCLIText(t, output, "\x1b[?1049h")
+	waitCLIText(t, output, expected)
+	writeZshInput(t, input, "q")
+	_ = input.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func startCLIManage(t *testing.T, f *cliFixture) (*exec.Cmd, io.WriteCloser, *bufio.Reader) {
+	t.Helper()
+	browser := "stty rows 30 cols 120; exec " + cliBinary
+	cmd := f.command(t, "script", "-q", "-e", "-c", browser, "/dev/null")
+	cmd.Env = append(cmd.Env, "TERM=xterm", "DIU_COLOR=never")
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+	return cmd, input, bufio.NewReader(output)
+}
+
+func waitCLIText(t *testing.T, output *bufio.Reader, expected string) {
+	t.Helper()
+	var seen bytes.Buffer
+	marker := []byte(expected)
+	for !bytes.HasSuffix(seen.Bytes(), marker) {
+		value, err := output.ReadByte()
+		if err != nil {
+			t.Fatalf("terminal closed before %q: %v; output=%q", expected, err, seen.String())
+		}
+		seen.WriteByte(value)
+	}
+}
 
 type cliResult struct {
 	stdout string

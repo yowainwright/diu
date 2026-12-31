@@ -32,6 +32,10 @@ func NewRunner(stdin io.Reader, stdout, stderr io.Writer) *Runner {
 }
 
 func (r *Runner) Run(ctx context.Context, name string, args ...string) error {
+	return r.RunWithEnv(ctx, nil, name, args...)
+}
+
+func (r *Runner) RunWithEnv(ctx context.Context, env []string, name string, args ...string) error {
 	if _, ok := ctx.Deadline(); !ok {
 		return ErrDeadlineRequired
 	}
@@ -41,11 +45,14 @@ func (r *Runner) Run(ctx context.Context, name string, args ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return r.run(ctx, name, args)
+	return r.run(ctx, env, name, args)
 }
 
-func (r *Runner) run(ctx context.Context, name string, args []string) error {
+func (r *Runner) run(ctx context.Context, env []string, name string, args []string) error {
 	command := exec.CommandContext(ctx, name, args...)
+	if len(env) > 0 {
+		command.Env = append(command.Environ(), env...)
+	}
 	command.Stdin = r.stdin
 	command.Stdout = r.stdout
 	command.Stderr = r.stderr

@@ -2,7 +2,11 @@ package monitors
 
 import (
 	"debug/buildinfo"
+	"encoding/json"
 	"fmt"
+	"go/doc"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
@@ -274,16 +278,22 @@ func (m *GoMonitor) newGoBinaryPackage(name string, info os.FileInfo) *core.Pack
 }
 
 func (m *GoMonitor) addGoBinaryVersion(pkg *core.PackageInfo) {
-	if version, err := m.binaryVersion(pkg.Path); err == nil {
-		pkg.Version = version
+	info, err := buildinfo.ReadFile(pkg.Path)
+	if err != nil {
+		return
 	}
+	version, err := binaryVersion(info)
+	if err != nil {
+		return
+	}
+	pkg.Version = version
+	if info.Main.Replace != nil {
+		return
+	}
+	pkg.Description = goCommandSummary(info, cachedGoModule(info))
 }
 
-func (m *GoMonitor) binaryVersion(binaryPath string) (string, error) {
-	info, err := buildinfo.ReadFile(binaryPath)
-	if err != nil {
-		return "", err
-	}
+func binaryVersion(info *buildinfo.BuildInfo) (string, error) {
 	version := strings.TrimSpace(info.Main.Version)
 	hasVersion := version != ""
 	isReleasedVersion := version != "(devel)"
@@ -292,4 +302,82 @@ func (m *GoMonitor) binaryVersion(binaryPath string) (string, error) {
 		return "", fmt.Errorf("version not found")
 	}
 	return version, nil
+}
+
+func cachedGoModule(info *buildinfo.BuildInfo) string {
+	module := info.Main
+	if strings.HasPrefix(module.Path, "-") {
+		return ""
+	}
+	env := []string{"GOPROXY=off", "GOWORK=off", "GOTOOLCHAIN=local", "GOSUMDB=off", "GONOPROXY=none"}
+	output, err := managerOutput(env, "go", "list", "-m", "-json", module.Path+"@"+module.Version)
+	if err != nil {
+		return ""
+	}
+	return matchingModuleDir(info, output)
+}
+
+func matchingModuleDir(info *buildinfo.BuildInfo, output []byte) string {
+	module := info.Main
+	var found struct {
+		Path, Version, Dir string
+		Replace            json.RawMessage
+	}
+	if json.Unmarshal(output, &found) != nil {
+		return ""
+	}
+	identity := found.Path == module.Path && found.Version == module.Version
+	match := identity && found.Replace == nil
+	if !match {
+		return ""
+	}
+	return found.Dir
+}
+
+func goCommandSummary(info *buildinfo.BuildInfo, moduleDir string) string {
+	if !filepath.IsAbs(moduleDir) {
+		return ""
+	}
+	rel, ok := strings.CutPrefix(info.Path+"/", info.Main.Path+"/")
+	if !ok {
+		return ""
+	}
+	dir := installedPath(moduleDir, rel)
+	return commandSourceSummary(dir)
+}
+
+func commandSourceSummary(dir string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		source := strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go")
+		if !source {
+			continue
+		}
+		text := goFileSummary(dir, name)
+		if text != "" {
+			return text
+		}
+	}
+	return ""
+}
+
+func goFileSummary(dir, name string) string {
+	data := metadataFile(dir, name)
+	if len(data) == 0 {
+		return ""
+	}
+	mode := parser.ParseComments | parser.PackageClauseOnly
+	file, err := parser.ParseFile(token.NewFileSet(), name, data, mode)
+	if err != nil {
+		return ""
+	}
+	if file.Name.Name != "main" {
+		return ""
+	}
+	var pkg doc.Package
+	return pkg.Synopsis(file.Doc.Text())
 }

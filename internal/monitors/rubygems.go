@@ -49,13 +49,21 @@ func (m *RubyGemsMonitor) GetInstalledPackages() ([]*core.PackageInfo, error) {
 }
 
 func rubyGemsPackageInfo(gem rubyGemPackage) *core.PackageInfo {
-	return &core.PackageInfo{Name: gem.Name, Version: gem.Version, Tool: core.ToolGem, Path: gem.Path}
+	return &core.PackageInfo{
+		Name: gem.Name, Version: gem.Version, Tool: core.ToolGem, Path: gem.Path,
+		Description: gem.Summary, Homepage: gem.Homepage, Dependencies: gem.Dependencies,
+	}
 }
 
 func VerifyRubyGemsRemoval(pkg *core.PackageInfo) error {
+	_, _, err := RubyGemsUsers(pkg)
+	return err
+}
+
+func RubyGemsUsers(pkg *core.PackageInfo) ([]string, bool, error) {
 	snapshot, err := readRubyGemsSnapshot()
 	if err != nil {
-		return err
+		return nil, false, err
 	}
 	for _, gem := range snapshot.Packages {
 		hasIdentity := gem.Name == pkg.Name && gem.Version == pkg.Version
@@ -64,11 +72,12 @@ func VerifyRubyGemsRemoval(pkg *core.PackageInfo) error {
 			continue
 		}
 		if *gem.IsDefault {
-			return fmt.Errorf("cannot uninstall default gem %s", pkg.Name)
+			return nil, false, fmt.Errorf("cannot uninstall default gem %s", pkg.Name)
 		}
-		return nil
+		complete := gem.RequiredBy != nil && !gem.IsIncomplete
+		return gem.RequiredBy, complete, nil
 	}
-	return fmt.Errorf("gem %s changed since the last scan; run diu scan", pkg.Name)
+	return nil, false, fmt.Errorf("gem %s changed since the last scan; run diu scan", pkg.Name)
 }
 
 func RubyGemsExecutables() (map[string]*core.PackageInfo, error) {
@@ -267,6 +276,7 @@ def exposed_source?(spec, command)
   end.find { |path| File.file?(path) && File.executable?(path) }
   active && File.identical?(active, spec.bin_file(command))
 end
+selected = {}
 packages = Gem::Specification.map(&:name).uniq.sort.map do |name|
   candidates = Gem::Dependency.new(name, Gem::Requirement.default_prerelease).matching_specs(true)
   candidates = candidates.reject { |candidate| candidate.executables.empty? }
@@ -274,6 +284,7 @@ packages = Gem::Specification.map(&:name).uniq.sort.map do |name|
     candidate.executables.any? { |command| exposed_source?(candidate, command) }
   end || candidates.first
   next unless spec
+  selected[name] = spec
   commands = spec.executables.sort.map do |command|
     path = Gem.bin_path(name, command, Gem::Requirement.default_prerelease)
     source = spec.bin_file(command)
@@ -282,7 +293,34 @@ packages = Gem::Specification.map(&:name).uniq.sort.map do |name|
   end.compact
   {name: name, version: spec.version.to_s, root: File.expand_path(spec.base_dir),
    path: File.expand_path(spec.full_gem_path), platform: spec.platform.to_s,
-   default: spec.default_gem?, executables: commands}
+   default: spec.default_gem?, executables: commands, summary: spec.summary, homepage: spec.homepage}
 end.compact
+users = Hash.new { |hash, key| hash[key] = [] }
+incomplete = {}
+Gem::Specification.each do |user|
+  user.runtime_dependencies.each do |dep|
+    target = selected[dep.name]
+    next unless target && dep.match?(target)
+    matches = dep.matching_specs(true)
+    if matches.size == 1 && matches.first == target
+      users[dep.name] << user.name
+    else
+      incomplete[dep.name] = true
+    end
+  end
+end
+packages.each do |package|
+  package[:required_by] = users[package[:name]].uniq.sort
+  package[:incomplete] = incomplete.fetch(package[:name], false)
+  spec = selected.fetch(package[:name])
+  unknown = false
+  names = spec.runtime_dependencies.map do |dep|
+    matches = dep.matching_specs(true)
+    unknown = true unless matches.size == 1
+    next unless matches.size == 1 && matches.first == selected[dep.name]
+    dep.name
+  end.compact
+  package[:dependencies] = names unless unknown && names.empty?
+end
 puts JSON.generate({schema: 1, ruby: Gem.ruby, packages: packages})
 `

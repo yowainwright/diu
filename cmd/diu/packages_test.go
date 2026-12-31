@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -367,23 +366,14 @@ func TestPrintPackageListCSVWriterError(t *testing.T) {
 }
 
 func TestManagePackagesDryRun(t *testing.T) {
-	config := setupTestHomeConfig(t)
-	store := openTestStore(t, config)
-	updateTestPackage(t, store, &core.PackageInfo{
-		Name:    "ripgrep",
-		Tool:    core.ToolHomebrew,
-		Version: "13.0",
-	})
-	closeTestStore(t, store)
-
-	cmd := manageCommandForTest(t, "--uninstall", "ripgrep", "--dry-run")
-
+	removalFixture(t)
+	cmd := manageCommandForTest(t, "--uninstall", "jq", "--dry-run")
 	out := captureStdout(t, func() {
 		if err := managePackages(cmd, nil); err != nil {
 			t.Fatalf("managePackages failed: %v", err)
 		}
 	})
-	if !strings.Contains(out, "brew uninstall ripgrep") {
+	if !strings.Contains(out, "HOMEBREW_NO_AUTOREMOVE=1 brew uninstall jq") {
 		t.Fatalf("expected dry-run plan, got: %q", out)
 	}
 }
@@ -437,7 +427,7 @@ func TestPackageBrowserQuitsCleanly(t *testing.T) {
 
 func TestPackageBrowserSelectionFollowsArrowAndPageKeys(t *testing.T) {
 	packages := make([]*core.PackageInfo, 15)
-	browser := packageBrowser{}
+	browser := packageBrowser{terminal: &browserTerminal{rows: 17, columns: 80}}
 	cases := []struct {
 		key               string
 		selection, offset int
@@ -447,10 +437,11 @@ func TestPackageBrowserSelectionFollowsArrowAndPageKeys(t *testing.T) {
 		if _, err := browser.handleInput(tt.key, packages); err != nil {
 			t.Fatal(err)
 		}
-		isWrong := browser.selection != tt.selection || browser.offset != tt.offset
+		offset := browser.pageOffset()
+		isWrong := browser.selection != tt.selection || offset != tt.offset
 		if isWrong {
 			t.Fatalf("%s: selection/offset = %d/%d, want %d/%d", tt.key,
-				browser.selection, browser.offset, tt.selection, tt.offset)
+				browser.selection, offset, tt.selection, tt.offset)
 		}
 	}
 }
@@ -461,6 +452,25 @@ func TestPackageBrowserEmptySelectionIsHarmless(t *testing.T) {
 		if _, err := browser.handleInput(key, nil); err != nil {
 			t.Fatalf("%s: %v", key, err)
 		}
+	}
+}
+
+func TestPackageBrowserKeepsSelectionOnResize(t *testing.T) {
+	terminal := &browserTerminal{rows: 36, columns: 120}
+	browser := packageBrowser{terminal: terminal}
+	browser.navigate("pagedown", 60)
+	if browser.selection != 31 {
+		t.Fatalf("page down selected %d, want 31", browser.selection)
+	}
+	terminal.rows = 18
+	if browser.pageOffset() != 26 {
+		t.Fatalf("resized page starts at %d, want 26", browser.pageOffset())
+	}
+	browser.search = "pkg"
+	browser.notice = "uninstall cancelled"
+	browser.navigate("pageup", 60)
+	if browser.selection != 20 {
+		t.Fatalf("page up with filter and notice selected %d, want 20", browser.selection)
 	}
 }
 
@@ -475,6 +485,36 @@ func TestPackageBrowserEnterShowsHighlightedDetails(t *testing.T) {
 	assertOutputContains(t, output, "Version: 2.0")
 	assertOutputContains(t, output, "↑/↓")
 	assertOutputOmits(t, output, "Action:")
+}
+
+func TestPackageBrowserFitsDetailsAboveFooter(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	pkg := browserDisplayPackage()
+	pkg.Version, pkg.Path = "1", "/opt/diu/jq"
+	pkg.Description = strings.Repeat("description ", 15)
+	terminal := &browserTerminal{rows: 12, columns: 40}
+	browser := packageBrowser{detail: pkg, terminal: terminal}
+	output := captureStderr(t, func() { browser.printScreen(nil) })
+	detail, _, _ := strings.Cut(output, "\x1b[11;1H")
+	assertOutputContains(t, detail, "Path: /opt/diu/jq")
+	if strings.Count(detail, "\n") > 10 {
+		t.Fatalf("detail overlaps the footer: %q", detail)
+	}
+	for _, line := range strings.Split(detail, "\n") {
+		if dx.VisibleWidth(line) > terminal.columns {
+			t.Fatalf("detail wraps: %q", line)
+		}
+	}
+}
+
+func TestPackageBrowserShowsResizeHintForShortDetails(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	pkg := browserDisplayPackage()
+	terminal := &browserTerminal{rows: 8, columns: 80}
+	browser := packageBrowser{detail: pkg, terminal: terminal}
+	output := captureStderr(t, func() { browser.printScreen(nil) })
+	assertOutputContains(t, output, "Resize terminal to see package details")
+	assertOutputContains(t, output, "Esc back")
 }
 
 func TestBrowserShowsPackageFirstMetadata(t *testing.T) {
@@ -512,8 +552,8 @@ func TestBrowserProjectLinkOnlyWrapsMarker(t *testing.T) {
 	if invalidLink {
 		t.Fatalf("description is missing or inside the link: %q", output)
 	}
-	if !strings.Contains(output, "\x1b[38;2;255;105;180m[->]") {
-		t.Fatalf("missing hot pink project marker: %q", output)
+	if !strings.Contains(output, opening+"\x1b[38;2;255;105;180m↗ \x1b[0m") {
+		t.Fatalf("project link should include the space after the arrow: %q", output)
 	}
 }
 
@@ -558,14 +598,45 @@ func TestBrowserFitsLongDescriptionsWithinEightyColumns(t *testing.T) {
 	if !strings.Contains(output, "description ") {
 		t.Fatalf("description omitted: %q", output)
 	}
-	if !strings.Contains(output, "[->]") {
-		t.Fatalf("ASCII project marker was lost during truncation: %q", output)
+	if !strings.Contains(output, "↗") {
+		t.Fatalf("project marker was lost during truncation: %q", output)
 	}
 	for _, line := range strings.Split(output, "\n") {
 		if dx.VisibleWidth(line) > 80 {
 			t.Fatalf("browser line exceeds 80 columns: %q", line)
 		}
 	}
+}
+
+func TestBrowserDescriptionUsesAvailableColumns(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	pkg := browserDisplayPackage()
+	pkg.Description = strings.Repeat("界", 34)
+	terminal := &browserTerminal{rows: 24, columns: 140}
+	browser := packageBrowser{terminal: terminal}
+	packages := []*core.PackageInfo{pkg}
+	for _, columns := range []int{140, 80, 32} {
+		terminal.columns = columns
+		output := captureStderr(t, func() { browser.printList(cliOutput(), packages, columns) })
+		row := assertBrowserTableMargins(t, output, columns)
+		showFullDescription := columns == 140
+		if strings.Contains(row, pkg.Description+" ↗") != showFullDescription {
+			t.Fatalf("description in %d columns: %q", columns, row)
+		}
+	}
+}
+
+func assertBrowserTableMargins(t *testing.T, output string, columns int) string {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+	header, row := lines[len(lines)-2], lines[len(lines)-1]
+	headerFits := strings.HasPrefix(header, "      package") && dx.VisibleWidth(header) < columns
+	rowFits := strings.HasPrefix(row, " >") && dx.VisibleWidth(row) == columns-1
+	hasMargins := headerFits && rowFits
+	if !hasMargins {
+		t.Fatalf("expected one column on each side in a %d-column terminal: %q", columns, output)
+	}
+	return row
 }
 
 func TestManagePackagesShowsDependentsOutsideSearch(t *testing.T) {
@@ -590,7 +661,7 @@ func TestPackageBrowserNavigatesSearchesAndShowsDetails(t *testing.T) {
 	t.Setenv("DIU_COLOR", "never")
 	addBrowserNavigationPackages(t)
 
-	input := "np/target\n\nq"
+	input := "np/target\n\x1bq"
 	canUninstall := false
 	output := runPackageBrowserForTest(t, input, canUninstall)
 	for _, text := range []string{"Search: target", "target-package", "Version: 1.2.3", "Path: /opt/target"} {
@@ -602,17 +673,15 @@ func TestPackageBrowserNavigatesSearchesAndShowsDetails(t *testing.T) {
 
 func TestPackageBrowserUninstallsConfirmedPackage(t *testing.T) {
 	t.Setenv("DIU_COLOR", "never")
-	prependFakeCommand(t, "npm", "#!/bin/sh\nexit 0\n")
-	config := setupTestHomeConfig(t)
-	store := openTestStore(t, config)
-	updateTestPackage(t, store, &core.PackageInfo{Name: "typescript", Tool: core.ToolNPM})
-	closeTestStore(t, store)
-
+	config, _ := nodeRemovalFixture(t, "curl")
 	canUninstall := true
-	output := runPackageBrowserForTest(t, "utypescript\nq", canUninstall)
-	if !strings.Contains(output, "[ok] typescript uninstalled") {
+	output := runPackageBrowserForTest(t, "/curl\x1b[Buyq", canUninstall)
+	assertOutputContains(t, output, "Couldn’t check what needs curl. Remove it anyway?")
+	assertOutputContains(t, output, "[y/N]")
+	if !strings.Contains(output, "[ok] curl uninstalled") {
 		t.Fatalf("browser output = %q", output)
 	}
+	assertFileContents(t, os.Getenv("REMOVALS"), "uninstall -g curl\n")
 	assertNoNPMPackagesTracked(t, config)
 	assertOutputOmits(t, output, "Package number")
 }
@@ -633,15 +702,12 @@ func assertNoNPMPackagesTracked(t *testing.T, config *core.Config) {
 
 func TestPackageBrowserCancelsUninstall(t *testing.T) {
 	t.Setenv("DIU_COLOR", "never")
-	config := setupTestHomeConfig(t)
-	store := openTestStore(t, config)
-	updateTestPackage(t, store, &core.PackageInfo{Name: "typescript", Tool: core.ToolNPM})
-	closeTestStore(t, store)
-
+	config, _ := nodeRemovalFixture(t, "typescript")
 	canUninstall := true
-	output := runPackageBrowserForTest(t, "uwrong\nq", canUninstall)
+	output := runPackageBrowserForTest(t, "\nu\nq", canUninstall)
+	assertOutputContains(t, output, "[y/N]")
 	assertOutputContains(t, output, "uninstall cancelled")
-	store = openTestStore(t, config)
+	store := openTestStore(t, config)
 	defer closeTestStore(t, store)
 	packages, err := store.GetPackages(core.ToolNPM)
 	if err != nil {
@@ -653,13 +719,13 @@ func TestPackageBrowserCancelsUninstall(t *testing.T) {
 }
 
 func TestPackageBrowserSearchCancelsWithoutChangingSelection(t *testing.T) {
-	browser := packageBrowser{search: "old", selection: 13, offset: 12}
+	browser := packageBrowser{search: "old", selection: 13, terminal: &browserTerminal{rows: 18, columns: 80}}
 	for _, key := range []string{"/", "q", "u", "escape"} {
 		if _, err := browser.handleInput(key, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
-	isWrongPosition := browser.selection != 13 || browser.offset != 12
+	isWrongPosition := browser.selection != 13 || browser.pageOffset() != 12
 	isWrong := browser.search != "old" || isWrongPosition
 	if isWrong {
 		t.Fatalf("cancelled search changed browser: %+v", browser)
@@ -667,24 +733,21 @@ func TestPackageBrowserSearchCancelsWithoutChangingSelection(t *testing.T) {
 }
 
 func TestPackageBrowserSearchAppliesTextAndBackspace(t *testing.T) {
-	browser := packageBrowser{selection: 13, offset: 12}
-	for _, key := range []string{"/", "q", "u", "é", "backspace", "enter"} {
-		if _, err := browser.handleInput(key, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	isWrongPosition := browser.selection != 0 || browser.offset != 0
-	isWrong := browser.search != "qu" || isWrongPosition
-	if isWrong {
-		t.Fatalf("search did not apply: %+v", browser)
-	}
+	addBrowserNavigationPackages(t)
+	canUninstall := false
+	output := runPackageBrowserForTest(t, "/targeté\x7f", canUninstall)
+	screens := strings.Split(output, "DIU Packages")
+	noMatch, match := screens[len(screens)-2], screens[len(screens)-1]
+	assertOutputContains(t, noMatch, "No packages found")
+	assertOutputContains(t, match, "target-package")
+	assertOutputOmits(t, match, "package-00")
 }
 
 func TestPackageBrowserReadOnlyDoesNotAskToUninstall(t *testing.T) {
 	addBrowserNavigationPackages(t)
 	canUninstall := false
 	output := runPackageBrowserForTest(t, "uq", canUninstall)
-	assertOutputOmits(t, output, "Type target-package")
+	assertOutputOmits(t, output, "[y/N]")
 	assertOutputOmits(t, output, "u uninstall")
 }
 
@@ -696,12 +759,11 @@ func TestPackageBrowserEOFExitsCleanly(t *testing.T) {
 }
 
 func TestPackageBrowserConfirmationEOFExits(t *testing.T) {
-	addBrowserNavigationPackages(t)
+	nodeRemovalFixture(t, "typescript")
 	canUninstall := true
 	output := runPackageBrowserForTest(t, "u", canUninstall)
-	if count := strings.Count(output, "DIU Packages"); count != 1 {
-		t.Fatalf("confirmation EOF resumed browser %d times", count-1)
-	}
+	assertOutputContains(t, output, "[y/N]")
+	assertOutputOmits(t, output, "uninstalled")
 }
 
 func TestPackageBrowserEmptySearchClearsFilter(t *testing.T) {
@@ -721,7 +783,7 @@ func addBrowserNavigationPackages(t *testing.T) {
 
 	config := setupTestHomeConfig(t)
 	store := openTestStore(t, config)
-	for index := 0; index < defaultPageSize; index++ {
+	for index := 0; index < 24; index++ {
 		name := fmt.Sprintf("package-%02d", index)
 		updateTestPackage(t, store, &core.PackageInfo{Name: name, Tool: core.ToolNPM})
 	}
@@ -800,30 +862,31 @@ func TestUninstallByNameMultipleMatches(t *testing.T) {
 }
 
 func TestUninstallByNameDryRun(t *testing.T) {
-	config := setupTestHomeConfig(t)
-	store := openTestStore(t, config)
-	updateTestPackage(t, store, &core.PackageInfo{Name: "typescript", Tool: core.ToolNPM})
-	closeTestStore(t, store)
-
+	marker := removalFixture(t)
 	out := captureStdout(t, func() {
-		shouldAssumeYes := false
-		shouldDryRun := true
-		if err := uninstallByName("typescript", "", shouldAssumeYes, shouldDryRun); err != nil {
-			t.Fatalf("dry-run uninstall failed: %v", err)
+		if err := uninstallByName("jq", "", !assumeRemoval, previewRemoval); err != nil {
+			t.Fatal(err)
 		}
 	})
-	if !strings.Contains(out, "npm uninstall") {
-		t.Fatalf("expected npm uninstall plan, got: %q", out)
+	if out != "HOMEBREW_NO_AUTOREMOVE=1 brew uninstall jq\n" {
+		t.Fatalf("preview = %q", out)
 	}
+	assertFileMissing(t, marker)
 }
 
 func TestUninstallByNameDryRunPipUsesResolvedCommand(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	prependFakeCommand(t, pip3CommandName, "#!/bin/sh\nexit 0\n")
-
+	prependFakeCommand(t, "pip3", `#!/bin/sh
+case "$1" in
+ list) echo '[{"name":"ruff","version":"1"}]';;
+ inspect) echo '{"version":"1","installed":[{"metadata_location":"/env/ruff","metadata":{"name":"ruff","version":"1"}}]}';;
+ show) printf 'Name: ruff\nVersion: 1\nRequires:\n';;
+ *) exit 2;;
+esac
+`)
 	config := setupTestHomeConfig(t)
 	store := openTestStore(t, config)
-	updateTestPackage(t, store, &core.PackageInfo{Name: "ruff", Tool: core.ToolPip})
+	updateTestPackage(t, store, &core.PackageInfo{Name: "ruff", Tool: core.ToolPip, Version: "1", Path: "/env/ruff"})
 	closeTestStore(t, store)
 
 	out := captureStdout(t, func() {
@@ -839,16 +902,11 @@ func TestUninstallByNameDryRunPipUsesResolvedCommand(t *testing.T) {
 }
 
 func TestUninstallByNameAssumeYesExecutes(t *testing.T) {
-	prependFakeCommand(t, "npm", "#!/bin/sh\nexit 0\n")
-	config := setupTestHomeConfig(t)
-	store := openTestStore(t, config)
-	updateTestPackage(t, store, &core.PackageInfo{Name: "typescript", Tool: core.ToolNPM})
-	closeTestStore(t, store)
-
+	removalFixture(t)
 	out := captureStderr(t, func() {
 		shouldAssumeYes := true
 		shouldDryRun := false
-		if err := uninstallByName("typescript", "", shouldAssumeYes, shouldDryRun); err != nil {
+		if err := uninstallByName("jq", "", shouldAssumeYes, shouldDryRun); err != nil {
 			t.Fatalf("uninstall failed: %v", err)
 		}
 	})
@@ -1300,7 +1358,7 @@ func addPackageCommandFixtures(t *testing.T, config *core.Config) {
 		Version:    "1.7",
 		UsageCount: 4,
 		LastUsed:   time.Now().Add(-48 * time.Hour),
-		Path:       "/opt/homebrew/bin/jq",
+		Path:       filepath.Join(brewRootFixture(t), "jq"),
 	})
 	updateTestPackage(t, store, &core.PackageInfo{
 		Name:       "eslint",
@@ -1348,13 +1406,15 @@ func assertCheckPackagesUsesStorage(t *testing.T) {
 
 func assertManagePackagesDryRun(t *testing.T) {
 	t.Helper()
+	prependFakeCommand(t, "brew", strings.Replace(removalBrew, "jq 1", "jq 1.7", 1))
+	t.Setenv("BREW_INFO", strings.Replace(removalInfo, `"version":"1"`, `"version":"1.7"`, 1))
 
 	manageOutput := captureStdout(t, func() {
 		if err := managePackages(manageCommandForTest(t, "--uninstall", "jq", "--tool", "homebrew", "--dry-run"), nil); err != nil {
 			t.Fatalf("managePackages dry-run failed: %v", err)
 		}
 	})
-	if strings.TrimSpace(manageOutput) != "brew uninstall jq" {
+	if strings.TrimSpace(manageOutput) != "HOMEBREW_NO_AUTOREMOVE=1 brew uninstall jq" {
 		t.Fatalf("Dry-run output = %q, want brew uninstall jq", manageOutput)
 	}
 }
@@ -1395,7 +1455,8 @@ func assertPackageDetailOutput(t *testing.T) {
 	t.Helper()
 
 	detailOutput := captureStderr(t, func() {
-		printPackageDetail(&core.PackageInfo{Name: "jq", Tool: core.ToolHomebrew, Version: "1.7", Path: "/tmp/jq"}, nil)
+		browser := packageBrowser{detail: &core.PackageInfo{Name: "jq", Tool: core.ToolHomebrew, Version: "1.7", Path: "/tmp/jq"}}
+		browser.printScreen(nil)
 	})
 	hasName := strings.Contains(detailOutput, "jq")
 	hasVersion := strings.Contains(detailOutput, "Version:")
@@ -1422,14 +1483,14 @@ func TestPackageDependentsScopesAndDeduplicates(t *testing.T) {
 		{Name: "runtime", Tool: core.ToolNPM},
 		{Name: "z-tool", Tool: core.ToolHomebrew, Dependencies: []string{"runtime", "runtime"}},
 		{Name: "a-tool", Tool: core.ToolHomebrew, Dependencies: []string{"runtime"}},
-		{Name: "node-tool", Tool: core.ToolNPM, Dependencies: []string{"runtime"}},
+		{Name: "node-tool", Tool: core.ToolNPM, Dependencies: []string{"runtime", "homebrew/runtime"}},
 		{Name: "app", Tool: homebrewCaskTool, Dependencies: []string{"homebrew/runtime"}},
 	}
 	dependents := packageDependents(packages)
-	if !slices.Equal(dependents["homebrew/runtime"], []string{"a-tool", "app", "z-tool"}) {
+	if !slices.Equal(dependents["homebrew/runtime"], []string{"a-tool", "app", "node-tool", "z-tool"}) {
 		t.Fatalf("Homebrew dependents = %v", dependents["homebrew/runtime"])
 	}
-	if !slices.Equal(dependents["npm/runtime"], []string{"node-tool"}) {
+	if len(dependents["npm/runtime"]) != 0 {
 		t.Fatalf("npm dependents = %v", dependents["npm/runtime"])
 	}
 }
@@ -1480,8 +1541,8 @@ func TestUninstallGoBinaryRemovesBinaryAndState(t *testing.T) {
 			Path:        binaryPath,
 			Fingerprint: fingerprint,
 		}
-		shouldAssumeYes := true
-		if err := uninstallPackage(pkg, shouldAssumeYes); err != nil {
+		approved := "Couldn’t check what needs mytool. Remove it anyway?"
+		if err := uninstallPackage(pkg, approved); err != nil {
 			t.Fatalf("uninstallPackage failed: %v", err)
 		}
 	})
@@ -1552,8 +1613,6 @@ func assertGoBinaryUninstallRemovedState(t *testing.T, config *core.Config) {
 func TestInteractiveAndUninstallHelpers(t *testing.T) {
 	pkg := &core.PackageInfo{Name: "jq", Tool: core.ToolHomebrew}
 	assertSupportsPackageUninstall(t, pkg)
-	assertConfirmAndUninstallCancellation(t, pkg)
-	assertConfirmAndUninstallEOF(t, pkg)
 	assertBrowserScreenShowsUninstall(t, pkg)
 }
 
@@ -1565,32 +1624,6 @@ func assertSupportsPackageUninstall(t *testing.T, pkg *core.PackageInfo) {
 	}
 	if supportsUninstall(&core.PackageInfo{Name: "unknown", Tool: "unknown"}) {
 		t.Fatal("Expected unknown tool to reject uninstall")
-	}
-}
-
-func assertConfirmAndUninstallCancellation(t *testing.T, pkg *core.PackageInfo) {
-	t.Helper()
-
-	cancelReader := bufio.NewReader(strings.NewReader("no\n"))
-	var cancelErr error
-	captureStderr(t, func() {
-		cancelErr = confirmAndUninstall(cancelReader, pkg)
-	})
-	cancelled := cancelErr != nil && strings.Contains(cancelErr.Error(), "cancelled")
-	if !cancelled {
-		t.Fatalf("Expected cancellation error, got %v", cancelErr)
-	}
-}
-
-func assertConfirmAndUninstallEOF(t *testing.T, pkg *core.PackageInfo) {
-	t.Helper()
-
-	var readErr error
-	captureStderr(t, func() {
-		readErr = confirmAndUninstall(bufio.NewReader(strings.NewReader("")), pkg)
-	})
-	if !errors.Is(readErr, io.EOF) {
-		t.Fatalf("Expected wrapped EOF, got %v", readErr)
 	}
 }
 
@@ -1911,4 +1944,460 @@ func TestRemoveUninstalledPackageState(t *testing.T) {
 	if err := removeUninstalledPackageState(pkg); err != nil {
 		t.Fatalf("removeUninstalledPackageState failed: %v", err)
 	}
+}
+
+const removalBrew = `#!/bin/sh
+case "$1" in
+ --cellar|--caskroom) echo "$BREW_ROOT";;
+ list) if [ "$2" = --formula ]; then printf 'jq 1\noniguruma 1\nnode 1\n'; fi;;
+ info) printf '%s\n' "$BREW_INFO";;
+ uses) if [ "$4" = oniguruma ]; then echo jq; fi;;
+ uninstall) echo "$HOMEBREW_NO_AUTOREMOVE:$*" >> "$REMOVALS";;
+ *) exit 2;;
+esac
+`
+const removalInfo = `{"formulae":[
+{"name":"jq","installed":[{"version":"1","runtime_dependencies":[{"full_name":"oniguruma","declared_directly":true}]}]},
+{"name":"oniguruma","installed":[{"version":"1","runtime_dependencies":[]}]},
+{"name":"node","installed":[{"version":"1","runtime_dependencies":[]}]}],"casks":[]}`
+
+const (
+	assumeRemoval  = true
+	previewRemoval = true
+	allowRemoval   = true
+)
+
+func removalFixture(t *testing.T) string {
+	t.Helper()
+	config := setupTestHomeConfig(t)
+	t.Setenv("PATH", t.TempDir())
+	prependFakeCommand(t, "brew", removalBrew)
+	marker := filepath.Join(t.TempDir(), "calls")
+	t.Setenv("REMOVALS", marker)
+	t.Setenv("BREW_INFO", removalInfo)
+	root := brewRootFixture(t)
+	store := openTestStore(t, config)
+	defer closeTestStore(t, store)
+	for _, name := range []string{"jq", "oniguruma", "node"} {
+		updateTestPackage(t, store, &core.PackageInfo{Name: name, Tool: core.ToolHomebrew, Version: "1", UsageCount: 3, Path: filepath.Join(root, name)})
+	}
+	return marker
+}
+
+func TestRemovalBlockedOutsideSearch(t *testing.T) {
+	marker := removalFixture(t)
+	output := runPackageBrowserForTest(t, "/oniguruma\x1b[Buq", allowRemoval)
+	assertOutputContains(t, output, "Can’t remove oniguruma. jq needs it.")
+	assertOutputOmits(t, output, "[y/N]")
+	assertFileMissing(t, marker)
+}
+
+func TestRemovalUnknown(t *testing.T) {
+	marker := removalFixture(t)
+	t.Setenv("BREW_INFO", "{}")
+	output := runPackageBrowserForTest(t, "/node\x1b[Bu\nq", allowRemoval)
+	assertOutputContains(t, output, "Couldn’t check what needs node. Remove it anyway?")
+	assertOutputContains(t, output, "[y/N]")
+	assertFileMissing(t, marker)
+}
+
+func TestRemovalDryRun(t *testing.T) {
+	marker := removalFixture(t)
+	for _, name := range []string{"oniguruma", "node"} {
+		if name == "node" {
+			t.Setenv("BREW_INFO", "{}")
+		}
+		var refusal error
+		output := captureStdout(t, func() { refusal = uninstallByName(name, "", !assumeRemoval, previewRemoval) })
+		unsafePreview := refusal == nil || output != ""
+		if unsafePreview {
+			t.Fatalf("unsafe preview %q, %v", output, refusal)
+		}
+		assertFileMissing(t, marker)
+	}
+}
+
+func TestRemovalAssumeYes(t *testing.T) {
+	marker := removalFixture(t)
+	if err := uninstallByName("oniguruma", "", assumeRemoval, !previewRemoval); err == nil {
+		t.Fatal("removed dependency")
+	}
+	t.Setenv("BREW_INFO", "{}")
+	err := uninstallByName("node", "", assumeRemoval, !previewRemoval)
+	if err == nil {
+		t.Fatal("removed without check")
+	}
+	assertOutputContains(t, err.Error(), "Open diu manage to decide.")
+	assertFileMissing(t, marker)
+	t.Setenv("BREW_INFO", removalInfo)
+	if err := uninstallByName("jq", "", assumeRemoval, !previewRemoval); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRemovalHomebrewKeepsDependencies(t *testing.T) {
+	t.Setenv("HOMEBREW_NO_AUTOREMOVE", "0")
+	for _, tool := range []string{core.ToolHomebrew, homebrewCaskTool} {
+		path := filepath.Join(t.TempDir(), "library")
+		t.Setenv("LIBRARY", path)
+		if err := os.WriteFile(path, []byte("installed"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		prependFakeCommand(t, "brew", `#!/bin/sh
+if [ "$HOMEBREW_NO_AUTOREMOVE" != 1 ]; then echo removed > "$LIBRARY"; fi
+`)
+		if err := runUninstall(&core.PackageInfo{Tool: tool, Name: "jq"}); err != nil {
+			t.Fatal(err)
+		}
+		assertFileContents(t, path, "installed")
+		if os.Getenv("HOMEBREW_NO_AUTOREMOVE") != "0" {
+			t.Fatal("parent changed")
+		}
+	}
+}
+
+func nodeInstall(t *testing.T, name string) string {
+	t.Helper()
+	root := removalFixtureDir(t)
+	t.Setenv("ACTIVE_ROOT", root)
+	path := filepath.Join(root, name)
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf(`{"name":%q,"version":"1"}`, name)
+	if err := os.WriteFile(filepath.Join(path, "package.json"), []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func nodeRemovalFixture(t *testing.T, name string) (*core.Config, *core.PackageInfo) {
+	t.Helper()
+	config := setupTestHomeConfig(t)
+	t.Setenv("REMOVALS", filepath.Join(t.TempDir(), "calls"))
+	t.Setenv("NODE_APP", name)
+	prependFakeCommand(t, "npm", `#!/bin/sh
+case "$1" in
+ root) echo "$ACTIVE_ROOT";;
+ list) printf '{"dependencies":{"%s":{"version":"1"}}}' "$NODE_APP";;
+ uninstall) echo "$*" >> "$REMOVALS";;
+ *) exit 2;;
+esac
+`)
+	pkg := &core.PackageInfo{Tool: core.ToolNPM, Name: name, Version: "1", Path: nodeInstall(t, name), UsageCount: 7}
+	store := openTestStore(t, config)
+	updateTestPackage(t, store, pkg)
+	closeTestStore(t, store)
+	return config, pkg
+}
+
+func TestRemovalChangedGlobalRoot(t *testing.T) {
+	config, pkg := nodeRemovalFixture(t, "typescript")
+	browser := packageBrowser{canUninstall: true}
+	if err := browser.openUninstall(pkg); err != nil {
+		t.Fatal(err)
+	}
+	if browser.pendingUninstall == nil {
+		t.Fatal(browser.notice)
+	}
+	other := nodeInstall(t, "typescript")
+	acceptRemoval(t, &browser)
+	assertFileMissing(t, os.Getenv("REMOVALS"))
+	assertOutputContains(t, browser.notice, "Run diu scan again")
+	verifySwitchedInstall(t, config, pkg, other)
+}
+
+func verifySwitchedInstall(t *testing.T, config *core.Config, pkg *core.PackageInfo, other string) {
+	t.Helper()
+	err := uninstallByName(pkg.Name, "", assumeRemoval, !previewRemoval)
+	if err == nil {
+		t.Fatal("accepted other install")
+	}
+	assertOutputContains(t, err.Error(), "Run diu scan again")
+	output := runPackageBrowserForTest(t, "uq", allowRemoval)
+	assertOutputContains(t, output, "Run diu scan again")
+	assertFileMissing(t, os.Getenv("REMOVALS"))
+	assertBothInstalls(t, config, pkg, other)
+}
+
+func assertBothInstalls(t *testing.T, config *core.Config, pkg *core.PackageInfo, other string) {
+	t.Helper()
+	for _, path := range []string{pkg.Path, other} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := openTestStore(t, config)
+	defer closeTestStore(t, store)
+	current, err := store.GetPackage(pkg.Tool, pkg.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.UsageCount != 7 {
+		t.Fatal("lost history")
+	}
+}
+
+func TestRemovalChangesAfterPrompt(t *testing.T) {
+	marker := removalFixture(t)
+	t.Setenv("BREW_INFO", "{}")
+	browser := packageBrowser{canUninstall: true}
+	pkg := &core.PackageInfo{Name: "node", Tool: core.ToolHomebrew, Version: "1", Path: filepath.Join(os.Getenv("BREW_ROOT"), "node")}
+	if err := browser.openUninstall(pkg); err != nil {
+		t.Fatal(err)
+	}
+	recordPossibleUser(t)
+	acceptRemoval(t, &browser)
+	assertFileMissing(t, marker)
+	output := captureStderr(t, func() {
+		if err := browser.render([]*core.PackageInfo{pkg}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	assertOutputContains(t, output, "cli")
+	assertOutputContains(t, output, "[y/N]")
+	t.Setenv("BREW_INFO", strings.Replace(removalInfo, "oniguruma", "node", 1))
+	acceptRemoval(t, &browser)
+	assertFileMissing(t, marker)
+	assertOutputContains(t, browser.notice, "jq needs it")
+}
+
+func acceptRemoval(t *testing.T, browser *packageBrowser) {
+	t.Helper()
+	if browser.pendingUninstall == nil {
+		t.Fatalf("uninstall dialog did not open: %s", browser.notice)
+	}
+	if err := browser.handleConfirmation("y"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRemovalUnreadableDirectory(t *testing.T) {
+	marker := removalFixture(t)
+	config, err := core.LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := brewNodeFixture(t, os.Getenv("BREW_ROOT"))
+	unreadable := filepath.Join(bin, "node")
+	config.Monitoring.EnabledTools = []string{core.ToolHomebrew}
+	config.Monitoring.Filesystem.WatchPaths = map[string][]string{core.ToolHomebrew: {bin, unreadable}}
+	if err := config.Save(); err != nil {
+		t.Fatal(err)
+	}
+	assertNodeRemovalRefused(t, "Couldn’t check what needs node")
+	writeExecutableForTest(t, filepath.Join(bin, "mycli"), "#!"+unreadable+"\n")
+	assertNodeRemovalRefused(t, "mycli needs it")
+	assertFileMissing(t, marker)
+}
+
+func assertNodeRemovalRefused(t *testing.T, reason string) {
+	t.Helper()
+	output := runPackageBrowserForTest(t, "/node\x1b[Buq", allowRemoval)
+	assertOutputContains(t, output, reason)
+	err := uninstallByName("node", "", assumeRemoval, !previewRemoval)
+	if err == nil {
+		t.Fatal("unexpected removal")
+	}
+	assertOutputContains(t, err.Error(), reason)
+}
+
+func TestRemovalChangedGoBinary(t *testing.T) {
+	setupTestHomeConfig(t)
+	path, old := changedGoBinaryForRemoval(t)
+	pkg := &core.PackageInfo{Tool: core.ToolGoBinary, Name: "tool", Path: path, Fingerprint: old}
+	browser := packageBrowser{canUninstall: true}
+	if err := browser.openUninstall(pkg); err != nil {
+		t.Fatal(err)
+	}
+	if browser.pendingUninstall != nil {
+		t.Fatal("offered to remove changed file")
+	}
+	assertOutputContains(t, browser.notice, "Run diu scan again")
+}
+
+func TestRemovalFailureKeepsState(t *testing.T) {
+	marker := removalFixture(t)
+	prependFakeCommand(t, "brew", strings.Replace(removalBrew, `>> "$REMOVALS"`, `>> "$REMOVALS"; exit 2`, 1))
+	if err := uninstallByName("jq", "", assumeRemoval, !previewRemoval); err == nil {
+		t.Fatal("ignored failure")
+	}
+	assertFileContents(t, marker, "1:uninstall jq\n")
+	pkg, err := findNamedPackage("jq", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkg.UsageCount != 3 {
+		t.Fatal("lost usage")
+	}
+}
+
+func TestRemovalPossibleUserAfterPrompt(t *testing.T) {
+	marker := removalFixture(t)
+	t.Setenv("BREW_INFO", "{}")
+	browser := packageBrowser{canUninstall: true}
+	pkg := &core.PackageInfo{Name: "node", Tool: core.ToolHomebrew, Version: "1", Path: filepath.Join(os.Getenv("BREW_ROOT"), "node")}
+	if err := browser.openUninstall(pkg); err != nil {
+		t.Fatal(err)
+	}
+	prependFakeCommand(t, "brew", strings.Replace(removalBrew, "= oniguruma", "= node", 1))
+	acceptRemoval(t, &browser)
+	assertFileMissing(t, marker)
+	if browser.pendingUninstall != pkg {
+		t.Fatal("changed warning did not reopen the dialog")
+	}
+	assertOutputContains(t, browser.removalPrompt, "jq")
+}
+
+func TestPackageDetailRequirementStates(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	pkg := &core.PackageInfo{Tool: core.ToolHomebrew, Name: "oniguruma"}
+	browser := packageBrowser{detail: pkg}
+	unknown := captureStderr(t, func() { browser.printScreen(nil) })
+	assertOutputContains(t, unknown, "Depends on: Unknown")
+	assertOutputContains(t, unknown, "Required by: No known dependents")
+	pkg.Dependencies = []string{}
+	browser.dependents = map[string][]string{"homebrew/oniguruma": {"jq"}}
+	empty := captureStderr(t, func() { browser.printScreen(nil) })
+	assertOutputContains(t, empty, "Depends on: None reported")
+	assertOutputContains(t, empty, "Required by: jq")
+}
+
+func recordPossibleUser(t *testing.T) {
+	config, err := core.LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openTestStore(t, config)
+	updateTestPackage(t, store, &core.PackageInfo{Name: "cli", Tool: core.ToolNPM, Dependencies: []string{"homebrew/node"}})
+	closeTestStore(t, store)
+
+}
+
+func brewRootFixture(t *testing.T) string {
+	t.Helper()
+	root := removalFixtureDir(t)
+	t.Setenv("BREW_ROOT", root)
+	for _, name := range []string{"node", "oniguruma", "jq", "app", "other"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func removalFixtureDir(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func TestRemovalChangedBrewRoot(t *testing.T) {
+	marker := removalFixture(t)
+	brewRootFixture(t)
+	err := uninstallByName("jq", "", assumeRemoval, !previewRemoval)
+	if err == nil {
+		t.Fatal("wrong brew installation removed")
+	}
+	assertOutputContains(t, err.Error(), "Run diu scan again")
+	assertFileMissing(t, marker)
+}
+
+func TestRemovalMixedHomebrewEvidence(t *testing.T) {
+	marker := removalFixture(t)
+	info := strings.Replace(removalInfo, `"declared_directly":true}`, `"declared_directly":true},{"full_name":"node"}`, 1)
+	t.Setenv("BREW_INFO", info)
+	err := uninstallByName("node", "", assumeRemoval, !previewRemoval)
+	if err == nil {
+		t.Fatal("partial dependencies authorized removal")
+	}
+	assertOutputContains(t, err.Error(), "Open diu manage")
+	err = uninstallByName("oniguruma", "", assumeRemoval, !previewRemoval)
+	if err == nil {
+		t.Fatal("lost confirmed dependency")
+	}
+	assertOutputContains(t, err.Error(), "jq needs it")
+	assertFileMissing(t, marker)
+}
+
+func TestRemovalShadowedLauncher(t *testing.T) {
+	marker := removalFixture(t)
+	config, err := core.LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := executableFixtureDir(t, "cli")
+	bin := brewNodeFixture(t, os.Getenv("BREW_ROOT"))
+	writeExecutableForTest(t, filepath.Join(bin, "cli"), "#!"+filepath.Join(bin, "node")+"\n")
+	config.Monitoring.EnabledTools = []string{core.ToolHomebrew}
+	config.Monitoring.Filesystem.WatchPaths = map[string][]string{core.ToolHomebrew: {first, bin}}
+	if err := config.Save(); err != nil {
+		t.Fatal(err)
+	}
+	assertNodeRemovalRefused(t, "cli needs it")
+	assertFileMissing(t, marker)
+}
+
+func TestRemovalFindsRubyGemsInterpreterUsers(t *testing.T) {
+	config, _ := gemExecutableFixture(t)
+	ruby := os.Getenv("DIU_GEM_RUBY")
+	bin := filepath.Dir(ruby)
+	root := filepath.Join(removalFixtureDir(t), "Cellar", "ruby")
+	provider := filepath.Join(root, "1", "bin", "ruby")
+	moveRubyIntoFormula(t, ruby, provider)
+	writeGemExecutableWrappers(t, bin, "/usr/bin/env ruby")
+	config.Monitoring.EnabledTools = append(config.Monitoring.EnabledTools, core.ToolHomebrew)
+	config.Monitoring.Filesystem.WatchPaths = map[string][]string{core.ToolHomebrew: {bin}}
+	pkg := &core.PackageInfo{Tool: core.ToolHomebrew, Name: "ruby", Path: root, Version: "1"}
+	users, _ := interpreterUsers(config, pkg, []*core.PackageInfo{pkg})
+	if !slices.Contains(users, "cli-tools") {
+		t.Fatalf("Ruby removal missed dependent CLI: %v", users)
+	}
+}
+
+func moveRubyIntoFormula(t *testing.T, ruby, provider string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(provider), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(ruby, provider); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(provider, ruby); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func brewNodeFixture(t *testing.T, root string) string {
+	t.Helper()
+	dir := filepath.Join(root, "node", "1", "bin")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutableForTest(t, filepath.Join(dir, "node"), "node")
+	bin := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, "node"), filepath.Join(bin, "node")); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestRemovalUnownedShim(t *testing.T) {
+	marker := removalFixture(t)
+	config, err := core.LoadConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := executableFixtureDir(t, "node")
+	writeExecutableForTest(t, filepath.Join(bin, "mycli"), "#!"+filepath.Join(bin, "node")+"\n")
+	config.Monitoring.EnabledTools = []string{core.ToolHomebrew}
+	config.Monitoring.Filesystem.WatchPaths = map[string][]string{core.ToolHomebrew: {bin}}
+	if err := config.Save(); err != nil {
+		t.Fatal(err)
+	}
+	assertNodeRemovalRefused(t, "Couldn’t check what needs node")
+	assertFileMissing(t, marker)
 }

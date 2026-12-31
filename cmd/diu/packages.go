@@ -34,6 +34,8 @@ type packageListOptions struct {
 	Format string
 }
 
+type removalConfirmation struct{ warning string }
+
 func listPackages(cmd *command, _ []string) error {
 	if err := validateReportFormat(cmd); err != nil {
 		return err
@@ -338,9 +340,20 @@ func packageDependencyKey(tool, name string, installed map[string]*core.PackageI
 }
 
 func packageDependencyTarget(tool, name string) (string, string) {
+	if nodeManager(tool) {
+		formula, ok := strings.CutPrefix(name, "homebrew/")
+		if !ok {
+			return "", ""
+		}
+		return core.ToolHomebrew, formula
+	}
 	if tool != homebrewCaskTool {
 		return tool, name
 	}
+	return caskDependencyTarget(tool, name)
+}
+
+func caskDependencyTarget(tool, name string) (string, string) {
 	targetTool, targetName, qualified := strings.Cut(name, "/")
 	if !qualified {
 		return tool, name
@@ -470,19 +483,23 @@ func runPackageBrowser(canUninstall bool) error {
 	return browser.run()
 }
 
+const browserFooterRows = 2
+
 type packageBrowser struct {
-	packages     []*core.PackageInfo
-	dependents   map[string][]string
-	reader       *bufio.Reader
-	terminal     *browserTerminal
-	search       string
-	draftSearch  []rune
-	isSearching  bool
-	offset       int
-	selection    int
-	detail       *core.PackageInfo
-	notice       string
-	canUninstall bool
+	packages          []*core.PackageInfo
+	dependents        map[string][]string
+	reader            *bufio.Reader
+	terminal          *browserTerminal
+	search            string
+	previousSearch    string
+	previousSelection int
+	isSearching       bool
+	selection         int
+	detail            *core.PackageInfo
+	pendingUninstall  *core.PackageInfo
+	removalPrompt     string
+	notice            string
+	canUninstall      bool
 }
 
 func (b *packageBrowser) run() (err error) {
@@ -558,6 +575,9 @@ func (b *packageBrowser) runStep() (bool, error) {
 		return false, err
 	}
 	input, err := readBrowserKey(b.reader)
+	if errors.Is(err, errBrowserResize) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -575,19 +595,46 @@ func (b *packageBrowser) filteredPackages() ([]*core.PackageInfo, error) {
 
 func (b *packageBrowser) moveSelection(delta, count int) {
 	b.selection = max(0, min(b.selection+delta, count-1))
-	b.offset = b.selection / defaultPageSize * defaultPageSize
+}
+
+func (b *packageBrowser) pageSize() int {
+	rows, _ := b.terminal.dimensions()
+	const headingRows = 3
+	available := rows - headingRows - browserFooterRows
+	hasSearchLine := b.isSearching || b.search != ""
+	if hasSearchLine {
+		available--
+	}
+	if b.notice != "" {
+		available--
+	}
+	return max(0, available)
+}
+
+func (b *packageBrowser) pageOffset() int {
+	size := max(1, b.pageSize())
+	page := b.selection / size
+	return page * size
 }
 
 func (b *packageBrowser) handleInput(input string, filtered []*core.PackageInfo) (bool, error) {
 	if input == "quit" {
 		return true, nil
 	}
+	if b.pendingUninstall != nil {
+		return false, b.handleConfirmation(input)
+	}
 	if b.isSearching {
-		return false, b.handleSearch(input)
+		b.handleSearch(input, filtered)
+		return false, nil
+	}
+	if input == actionUninstall {
+		return false, b.promptSelected(filtered)
 	}
 	b.detail = nil
+	done, err := b.handleBrowserKey(input, filtered)
 	b.notice = ""
-	return b.handleBrowserKey(input, filtered)
+	return done, err
 }
 
 func (b *packageBrowser) handleBrowserKey(input string, filtered []*core.PackageInfo) (bool, error) {
@@ -597,10 +644,10 @@ func (b *packageBrowser) handleBrowserKey(input string, filtered []*core.Package
 	case "up", "down", "pageup", "pagedown", actionNext, actionPrevious:
 		b.navigate(input, len(filtered))
 	case actionSearch:
+		b.previousSearch, b.previousSelection = b.search, b.selection
+		b.search = ""
+		b.selection = 0
 		b.isSearching = true
-		b.draftSearch = nil
-	case actionUninstall:
-		return false, b.uninstall(filtered)
 	case "enter":
 		b.detail = b.selectedPackage(filtered)
 	}
@@ -614,28 +661,37 @@ func (b *packageBrowser) navigate(key string, count int) {
 	case "down":
 		b.moveSelection(1, count)
 	case "pageup", actionPrevious:
-		b.moveSelection(-defaultPageSize, count)
+		b.moveSelection(-b.pageSize(), count)
 	case "pagedown", actionNext:
-		b.moveSelection(defaultPageSize, count)
+		b.moveSelection(b.pageSize(), count)
 	}
 }
 
-func (b *packageBrowser) handleSearch(key string) error {
+func (b *packageBrowser) handleSearch(key string, filtered []*core.PackageInfo) {
 	switch key {
 	case "escape":
 		b.isSearching = false
+		b.search = b.previousSearch
+		b.selection = b.previousSelection
 	case "enter":
-		b.search = string(b.draftSearch)
-		b.selection, b.offset = 0, 0
 		b.isSearching = false
-	case "backspace":
-		b.draftSearch = b.draftSearch[:max(0, len(b.draftSearch)-1)]
+		b.detail = b.selectedPackage(filtered)
+	case "up", "down":
+		b.isSearching = false
 	default:
-		if utf8.RuneCountInString(key) == 1 {
-			b.draftSearch = append(b.draftSearch, []rune(key)...)
-		}
+		b.editSearch(key)
 	}
-	return nil
+}
+
+func (b *packageBrowser) editSearch(key string) {
+	if key == "backspace" {
+		_, width := utf8.DecodeLastRuneInString(b.search)
+		b.search = b.search[:len(b.search)-width]
+		return
+	}
+	if utf8.RuneCountInString(key) == 1 {
+		b.search += key
+	}
 }
 
 func (b *packageBrowser) selectedPackage(filtered []*core.PackageInfo) *core.PackageInfo {
@@ -645,39 +701,79 @@ func (b *packageBrowser) selectedPackage(filtered []*core.PackageInfo) *core.Pac
 	return filtered[b.selection]
 }
 
-func (b *packageBrowser) uninstall(filtered []*core.PackageInfo) error {
-	if !b.canUninstall {
+func (b *packageBrowser) promptSelected(filtered []*core.PackageInfo) error {
+	if b.pageSize() == 0 {
 		return nil
 	}
-	pkg := b.selectedPackage(filtered)
-	if pkg == nil {
-		return nil
-	}
-	if err := b.confirmUninstall(pkg); err != nil {
-		return err
-	}
-	return b.reloadPackages()
+	b.notice = ""
+	return b.openUninstall(b.selectedPackage(filtered))
 }
 
-func (b *packageBrowser) confirmUninstall(pkg *core.PackageInfo) error {
+func (b *packageBrowser) openUninstall(pkg *core.PackageInfo) error {
+	canPrompt := b.canUninstall && pkg != nil
+	if !canPrompt {
+		return nil
+	}
+	if !supportsUninstall(pkg) {
+		b.notice = fmt.Sprintf("uninstall is not supported for %s packages", pkg.Tool)
+		return nil
+	}
+	warning, err := removalWarning(pkg)
+	if err != nil {
+		b.notice = err.Error()
+		return nil
+	}
+	b.removalPrompt = warning
+	b.pendingUninstall = pkg
+	return b.terminal.discardInput()
+}
+
+func (b *packageBrowser) handleConfirmation(key string) error {
+	switch key {
+	case "y", "Y":
+		rows, columns := b.terminal.dimensions()
+		if !uninstallDialogFits(b.uninstallDialogLines(columns), rows, columns) {
+			return nil
+		}
+		pkg := b.pendingUninstall
+		b.pendingUninstall = nil
+		return b.uninstallConfirmed(pkg)
+	case "enter", "escape", "n", "N", actionQuit:
+		b.pendingUninstall = nil
+		b.notice = "uninstall cancelled"
+	}
+	return nil
+}
+
+func (b *packageBrowser) uninstallConfirmed(pkg *core.PackageInfo) error {
 	if err := b.close(); err != nil {
 		return err
 	}
-	if b.terminal != nil {
-		b.reader = bufio.NewReader(cliOutput().Stdin())
+	err := uninstallPackage(pkg, b.removalPrompt)
+	if resumeErr := b.resume(); resumeErr != nil {
+		return errors.Join(err, resumeErr)
 	}
-	uninstallErr := confirmAndUninstall(b.reader, pkg)
-	if errors.Is(uninstallErr, io.EOF) {
-		return uninstallErr
-	}
-	if err := b.resume(); err != nil {
-		return errors.Join(uninstallErr, err)
+	return b.showRemovalResult(pkg, err)
+}
+
+func (b *packageBrowser) showRemovalResult(pkg *core.PackageInfo, err error) error {
+	var changed *removalConfirmation
+	if errors.As(err, &changed) {
+		b.pendingUninstall = pkg
+		b.removalPrompt = changed.warning
+		return b.terminal.discardInput()
 	}
 	b.notice = fmt.Sprintf("%s uninstalled", pkg.Name)
-	if uninstallErr != nil {
-		b.notice = uninstallErr.Error()
+	if err != nil {
+		b.notice = err.Error()
 	}
-	return nil
+	b.detail = nil
+	return b.reloadPackages()
+}
+
+func (e *removalConfirmation) Error() string {
+	message := strings.TrimSuffix(e.warning, " Remove it anyway?")
+	return message + " Open diu manage to decide."
 }
 
 func (b *packageBrowser) reloadPackages() error {
@@ -696,74 +792,125 @@ func (b *packageBrowser) render(filtered []*core.PackageInfo) error {
 			return err
 		}
 	}
-	if b.detail != nil {
-		printPackageDetail(b.detail, b.dependents)
-		cliOutput().UILine("Esc back  q quit")
-		return nil
-	}
 	b.printScreen(filtered)
+	if b.pendingUninstall != nil {
+		b.printUninstallDialog()
+	}
 	return nil
 }
 
 func (b *packageBrowser) printScreen(packages []*core.PackageInfo) {
 	out := cliOutput()
-	out.UILine()
-	out.UILine(out.UIStyle(dx.Highlight, "DIU Packages"))
-	if b.search != "" {
-		out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Search:"), b.search)
+	_, columns := b.terminal.dimensions()
+	if b.pageSize() == 0 {
+		out.UI(dx.Truncate("Resize terminal", columns))
+		b.printFooter(out)
+		return
 	}
-	b.printPackages(out, packages)
+	if b.detail != nil {
+		b.printPackageDetail(out, columns)
+	} else {
+		b.printList(out, packages, columns)
+	}
 	if b.notice != "" {
-		out.UILine(b.notice)
+		out.UILine(dx.Truncate(packageText(b.notice), columns))
 	}
+	b.printFooter(out)
+}
+
+func (b *packageBrowser) printList(out *dx.Out, packages []*core.PackageInfo, columns int) {
+	out.UILine()
+	out.UILine(out.UIStyle(dx.Highlight, dx.Truncate("DIU Packages", columns)))
+	showAppliedSearch := b.search != "" && !b.isSearching
+	if showAppliedSearch {
+		label := out.UIStyle(dx.Muted, "Search:") + " " + b.search
+		out.UILine(dx.Truncate(label, columns))
+	}
+	b.printPackages(out, packages, columns)
 	if b.isSearching {
-		out.UIPrintf("/ %s\nEnter apply  Esc cancel\n", string(b.draftSearch))
-		return
+		out.UILine(dx.Truncate("/ "+b.search, columns))
 	}
-	printBrowserActions(out, b.canUninstall)
 }
 
-func (b *packageBrowser) printPackages(out *dx.Out, packages []*core.PackageInfo) {
+func (b *packageBrowser) printPackages(out *dx.Out, packages []*core.PackageInfo, columns int) {
+	const margin = " "
+	tableWidth := max(0, columns-2*len(margin))
 	if len(packages) == 0 {
-		out.UILine(out.UIStyle(dx.Info, "No packages found"))
+		out.UILine(margin + out.UIStyle(dx.Info, dx.Truncate("No packages found", tableWidth)))
 		return
 	}
-	end := min(b.offset+defaultPageSize, len(packages))
-	page := packages[b.offset:end]
-	widths := packageColumnWidths(page, b.offset, b.dependents)
-	writePackageHeader(out.Stderr(), widths)
+	offset := b.pageOffset()
+	end := min(offset+b.pageSize(), len(packages))
+	page := packages[offset:end]
+	widths := packageColumnWidths(page, offset, b.dependents, tableWidth, tableWidth)
+	header := dx.Truncate(packageHeader(widths), tableWidth)
+	out.UILine(margin + out.UIStyle(dx.Muted, header))
 	for index, pkg := range page {
-		out.UILine(b.packageRow(out.Stderr(), pkg, index, widths))
+		row := b.packageRow(out.Stderr(), pkg, offset+index, widths, tableWidth)
+		out.UILine(margin + row)
 	}
 }
 
-func (b *packageBrowser) packageRow(writer io.Writer, pkg *core.PackageInfo, index int, widths []int) string {
+func (b *packageBrowser) packageRow(writer io.Writer, pkg *core.PackageInfo, index int, widths []int, tableWidth int) string {
 	required := b.dependents[pkg.Tool+"/"+pkg.Name]
-	values := packageRowValues(pkg, b.offset+index+1, required)
+	values := packageRowValues(pkg, index+1, required)
 	values[0] = ""
-	if b.offset+index == b.selection {
+	selected := index == b.selection
+	if selected {
 		values[0] = ">"
 	}
 	values[5] = packageDescription(pkg, widths[5], writer)
-	return styledPackageRow(writer, widths, values, pkg.UsageCount)
+	styled := styledPackageRow(writer, widths, values, pkg.UsageCount)
+	row := dx.Truncate(styled, tableWidth)
+	if selected {
+		return dx.SelectedRow(writer, dx.PadRight(row, tableWidth))
+	}
+	return row
 }
 
-func printBrowserActions(out *dx.Out, canUninstall bool) {
-	actions := []string{
+func (b *packageBrowser) printFooter(out *dx.Out) {
+	first, last := b.footerLines(out)
+	if b.terminal == nil {
+		out.UILine(first)
+		out.UILine(last)
+		return
+	}
+	rows, columns := b.terminal.dimensions()
+	out.UIPrintf("\x1b[%d;1H\x1b[2K%s", max(1, rows-1), dx.Truncate(first, columns))
+	out.UIPrintf("\x1b[%d;1H\x1b[2K%s", rows, dx.Truncate(last, columns))
+}
+
+func (b *packageBrowser) footerLines(out *dx.Out) (string, string) {
+	if b.pendingUninstall != nil {
+		return "", ""
+	}
+	uninstall := ""
+	if b.canUninstall {
+		uninstall = browserAction(out, "u", "uninstall", dx.Warning) + "  "
+	}
+	if b.isSearching {
+		hint := "↓ focus results"
+		if b.canUninstall {
+			hint += "  then " + strings.TrimSpace(uninstall)
+		}
+		return "Enter details  Esc cancel", hint
+	}
+	if b.detail != nil {
+		return "Esc back", uninstall + "q quit"
+	}
+	return listFooterLines(out, uninstall)
+}
+
+func listFooterLines(out *dx.Out, uninstall string) (string, string) {
+	navigation := []string{
 		browserAction(out, "↑/↓", "select", dx.Accent),
 		browserAction(out, "PgUp/PgDn", "page", dx.Accent),
 		browserAction(out, "Enter", "details", dx.Accent),
 	}
-	out.UILine()
-	out.UILine(strings.Join(actions, "  "))
-	actions = nil
-	if canUninstall {
-		actions = append(actions, browserAction(out, "u", "uninstall", dx.Warning))
-	}
-	for _, action := range [][2]string{{"/", "search"}, {"q", "quit"}} {
-		actions = append(actions, browserAction(out, action[0], action[1], dx.Accent))
-	}
-	out.UILine(strings.Join(actions, "  "))
+	search := browserAction(out, "/", "search", dx.Accent)
+	quit := browserAction(out, "q", "quit", dx.Accent)
+	actions := uninstall + search + "  " + quit
+	return strings.Join(navigation, "  "), actions
 }
 
 func browserAction(out *dx.Out, key, label string, tone dx.Tone) string {
@@ -772,23 +919,85 @@ func browserAction(out *dx.Out, key, label string, tone dx.Tone) string {
 	return fmt.Sprintf("%s %s", keyText, labelText)
 }
 
+func (b *packageBrowser) printUninstallDialog() {
+	rows, columns := b.terminal.dimensions()
+	lines := b.uninstallDialogLines(columns)
+	if !uninstallDialogFits(lines, rows, columns) {
+		lines = []string{dx.Truncate("Resize or Esc", columns)}
+	}
+	b.drawDialog(lines, rows, columns)
+}
+
+func uninstallDialogFits(lines []string, rows, columns int) bool {
+	fits := len(lines) <= rows && columns >= 18
+	return fits
+}
+
+func (b *packageBrowser) uninstallDialogLines(columns int) []string {
+	question := b.removalPrompt
+	if question == "" {
+		question = fmt.Sprintf("Uninstall %s?", packageText(b.pendingUninstall.Name))
+	}
+	return uninstallDialogLines(question, columns)
+}
+
+func (b *packageBrowser) drawDialog(lines []string, rows, columns int) {
+	row := 1 + (rows-len(lines))/2
+	column := 1 + (columns-dx.VisibleWidth(lines[0]))/2
+	for index, line := range lines {
+		if b.terminal == nil {
+			cliOutput().UILine(line)
+		} else {
+			cliOutput().UIPrintf("\x1b[%d;%dH%s", row+index, column, line)
+		}
+	}
+}
+
+func uninstallDialogLines(question string, columns int) []string {
+	width := max(1, min(columns-4, max(14, dx.VisibleWidth(question))))
+	border := "+" + strings.Repeat("-", width+2) + "+"
+	lines := []string{border}
+	for _, line := range wrapDialogText(question, width) {
+		lines = append(lines, "| "+dx.PadRight(line, width)+" |")
+	}
+	choiceRow := "| " + dx.PadRight("[y/N]", width) + " |"
+	return append(lines, choiceRow, border)
+}
+
+func wrapDialogText(text string, width int) []string {
+	var lines []string
+	var line strings.Builder
+	cells := 0
+	for _, r := range text {
+		size := dx.VisibleWidth(string(r))
+		needsWrap := cells > 0 && cells+size > width
+		if needsWrap {
+			lines = append(lines, line.String())
+			line.Reset()
+			cells = 0
+		}
+		line.WriteRune(r)
+		cells += size
+	}
+	return append(lines, line.String())
+}
+
 func writePackageTable(writer io.Writer, packages []*core.PackageInfo, offset int, dependents map[string][]string) {
-	widths := packageColumnWidths(packages, offset, dependents)
-	writePackageHeader(writer, widths)
+	widths := packageColumnWidths(packages, offset, dependents, reportColumns, reportDescriptionWidth)
+	_, _ = fmt.Fprintln(writer, dx.Paint(writer, dx.Muted, packageHeader(widths)))
 	for _, row := range packageRows(packages, offset, dependents, writer) {
 		_, _ = fmt.Fprintln(writer, row)
 	}
 }
 
-func writePackageHeader(writer io.Writer, widths []int) {
+func packageHeader(widths []int) string {
 	usesHeader := fmt.Sprintf("%*s", widths[2], "uses")
-	header := dx.Row(widths, "", "package", usesHeader, "last used", "required by", "description")
-	_, _ = fmt.Fprintln(writer, dx.Paint(writer, dx.Muted, header))
+	return dx.Row(widths, "", "package", usesHeader, "last used", "required by", "description")
 }
 
 func packageRows(packages []*core.PackageInfo, offset int, dependents map[string][]string, writer io.Writer) []string {
 	rows := make([]string, 0, len(packages))
-	widths := packageColumnWidths(packages, offset, dependents)
+	widths := packageColumnWidths(packages, offset, dependents, reportColumns, reportDescriptionWidth)
 	for index, pkg := range packages {
 		required := dependents[pkg.Tool+"/"+pkg.Name]
 		values := packageRowValues(pkg, offset+index+1, required)
@@ -799,16 +1008,19 @@ func packageRows(packages []*core.PackageInfo, offset int, dependents map[string
 	return rows
 }
 
-func packageColumnWidths(packages []*core.PackageInfo, offset int, dependents map[string][]string) []int {
+func packageColumnWidths(packages []*core.PackageInfo, offset int, dependents map[string][]string, columns, descriptionLimit int) []int {
 	lastSelection := strconv.Itoa(offset + len(packages))
 	widths := []int{max(3, len(lastSelection)), 7, 4, 10, 11, 11}
-	limits := []int{widths[0], 18, 20, 10, 16, 36}
+	extra := max(0, columns-reportColumns)
+	nameLimit := 18 + extra/4
+	dependentsLimit := 16 + extra/5
+	limits := []int{widths[0], nameLimit, 20, 10, dependentsLimit, descriptionLimit}
 	for index, pkg := range packages {
 		required := dependents[pkg.Tool+"/"+pkg.Name]
 		values := packageRowValues(pkg, offset+index+1, required)
 		growPackageWidths(widths, limits, values)
 	}
-	return fitPackageWidths(widths)
+	return fitPackageWidths(widths, columns)
 }
 
 func growPackageWidths(widths, limits []int, values []string) {
@@ -818,12 +1030,12 @@ func growPackageWidths(widths, limits []int, values []string) {
 	}
 }
 
-func fitPackageWidths(widths []int) []int {
+func fitPackageWidths(widths []int, columns int) []int {
 	total := 10
 	for _, width := range widths {
 		total += width
 	}
-	excess := max(0, total-80)
+	excess := max(0, total-columns)
 	minimums := []int{3, 7, 4, 10, 11, 11}
 	for _, column := range []int{5, 4, 1} {
 		available := widths[column] - minimums[column]
@@ -835,11 +1047,11 @@ func fitPackageWidths(widths []int) []int {
 }
 
 func packageRowValues(pkg *core.PackageInfo, selection int, required []string) []string {
-	name := packageText(pkg.Name)
+	name := packageDisplayName(pkg)
 	uses := strconv.Itoa(pkg.UsageCount)
 	last := formatLastUsed(pkg.LastUsed)
 	requiredBy := packageNames(required)
-	description := packageText(pkg.Description)
+	description := packageDescriptionText(pkg)
 	if dx.HTTPURL(pkg.Homepage) != "" {
 		description += " " + packageProjectMarker
 	}
@@ -873,70 +1085,97 @@ func packageUsageTone(uses int) dx.Tone {
 }
 
 func packageDescription(pkg *core.PackageInfo, width int, writer io.Writer) string {
-	description := packageText(pkg.Description)
+	description := packageDescriptionText(pkg)
 	homepage := dx.HTTPURL(pkg.Homepage)
 	if homepage == "" {
 		return dx.Truncate(description, width)
 	}
-	markerWidth := len(packageProjectMarker) + 1
+	markerWidth := dx.VisibleWidth(packageProjectMarker) + 1
 	description = dx.Truncate(description, width-markerWidth)
 	marker := dx.Hyperlink(writer, packageProjectMarker, homepage)
 	return fmt.Sprintf("%s %s", description, marker)
 }
 
-func printPackageDetail(pkg *core.PackageInfo, dependents map[string][]string) {
-	out := cliOutput()
-	out.UILine()
-	out.UILine(out.UIStyle(dx.Accent, pkg.Name))
-	out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Tool:"), pkg.Tool)
-	out.UIPrintf("%s %d\n", out.UIStyle(dx.Muted, "Used:"), pkg.UsageCount)
-	out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Last:"), formatLastUsed(pkg.LastUsed))
-	out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Description:"), packageText(pkg.Description))
-	out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Required by:"), packageNames(dependents[pkg.Tool+"/"+pkg.Name]))
-	out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Depends on:"), packageNames(pkg.Dependencies))
-	if homepage := dx.HTTPURL(pkg.Homepage); homepage != "" {
-		out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Project:"), homepage)
+func packageDisplayName(pkg *core.PackageInfo) string {
+	hasExecutablePath := pkg.Tool == core.ToolExecutable && pkg.Path != ""
+	if hasExecutablePath {
+		return packageText(filepath.Base(pkg.Path))
 	}
-	if pkg.Version != "" {
-		out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Version:"), pkg.Version)
+	return packageText(pkg.Name)
+}
+
+func packageDescriptionText(pkg *core.PackageInfo) string {
+	hasExecutablePath := pkg.Tool == core.ToolExecutable && pkg.Path != ""
+	if hasExecutablePath {
+		return packageText(filepath.Dir(pkg.Path))
 	}
-	if pkg.Path != "" {
-		out.UIPrintf("%s %s\n", out.UIStyle(dx.Muted, "Path:"), pkg.Path)
+	return packageText(pkg.Description)
+}
+
+func (b *packageBrowser) printPackageDetail(out *dx.Out, columns int) {
+	pkg := b.detail
+	users := b.dependents[pkg.Tool+"/"+pkg.Name]
+	lines := packageDetailLines(out, pkg, users)
+	rows, _ := b.terminal.dimensions()
+	available := rows - browserFooterRows
+	if b.notice != "" {
+		available--
+	}
+	if len(lines) > available {
+		out.UILine(dx.Truncate("Resize terminal to see package details", columns))
+		return
+	}
+	if len(lines) < available {
+		out.UILine()
+	}
+	for _, line := range lines {
+		out.UILine(dx.Truncate(line, columns))
 	}
 }
 
-func packageNames(names []string) string {
-	return packageText(strings.Join(names, ", "))
+func packageDetailLines(out *dx.Out, pkg *core.PackageInfo, users []string) []string {
+	lines := []string{
+		out.UIStyle(dx.Accent, packageDisplayName(pkg)),
+		packageDetailField(out, "Tool:", pkg.Tool),
+		packageDetailField(out, "Used:", strconv.Itoa(pkg.UsageCount)),
+		packageDetailField(out, "Last:", formatLastUsed(pkg.LastUsed)),
+		packageDetailField(out, "Description:", pkg.Description),
+		packageDetailField(out, "Required by:", dependentText(users)),
+		packageDetailField(out, "Depends on:", requirementText(pkg.Dependencies)),
+	}
+	lines = appendPackageDetailField(lines, out, "Project:", dx.HTTPURL(pkg.Homepage))
+	lines = appendPackageDetailField(lines, out, "Version:", pkg.Version)
+	return appendPackageDetailField(lines, out, "Path:", pkg.Path)
 }
 
-func packageText(text string) string {
-	text = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
-		}
-		return r
-	}, text)
-	text = strings.Join(strings.Fields(text), " ")
-	if text == "" {
-		return "—"
+func appendPackageDetailField(lines []string, out *dx.Out, label, value string) []string {
+	if value == "" {
+		return lines
 	}
-	return text
+	return append(lines, packageDetailField(out, label, value))
 }
 
-func confirmAndUninstall(reader *bufio.Reader, pkg *core.PackageInfo) error {
-	if !supportsUninstall(pkg) {
-		return fmt.Errorf("uninstall is not supported for %s packages", pkg.Tool)
+func packageDetailField(out *dx.Out, label, value string) string {
+	styledLabel := out.UIStyle(dx.Muted, label)
+	line := styledLabel + " " + packageText(value)
+	return line
+}
+
+func dependentText(users []string) string {
+	if len(users) == 0 {
+		return "No known dependents"
 	}
-	prompt := dx.NewPrompter(reader, cliOutput().Stderr())
-	message := fmt.Sprintf("Type %s to uninstall %s", pkg.Name, pkg.Name)
-	if err := prompt.Require(message, pkg.Name); err != nil {
-		if errors.Is(err, dx.ErrCancelled) {
-			return errors.New("uninstall cancelled")
-		}
-		return fmt.Errorf("failed to read uninstall confirmation: %w", err)
+	return packageNames(users)
+}
+
+func requirementText(names []string) string {
+	if names == nil {
+		return "Unknown"
 	}
-	shouldAssumeYes := false
-	return uninstallPackage(pkg, shouldAssumeYes)
+	if len(names) == 0 {
+		return "None reported"
+	}
+	return packageNames(names)
 }
 
 func uninstallByName(name, tool string, shouldAssumeYes bool, shouldDryRun bool) error {
@@ -949,11 +1188,13 @@ func uninstallByName(name, tool string, shouldAssumeYes bool, shouldDryRun bool)
 		return err
 	}
 	if shouldDryRun {
+		if err := confirmRemoval(pkg, ""); err != nil {
+			return err
+		}
 		return printDryRunUninstall(pkg)
 	}
 
-	confirmed := true
-	return uninstallPackage(pkg, confirmed)
+	return uninstallPackage(pkg, "")
 }
 
 func validateNamedUninstall(shouldAssumeYes bool, shouldDryRun bool) error {
@@ -1021,13 +1262,10 @@ func exactPackageMatches(packages []*core.PackageInfo, name string) []*core.Pack
 	return matches
 }
 
-func uninstallPackage(pkg *core.PackageInfo, shouldAssumeYes bool) error {
-	if !shouldAssumeYes {
-		if !supportsUninstall(pkg) {
-			return fmt.Errorf("uninstall is not supported for %s packages", pkg.Tool)
-		}
+func uninstallPackage(pkg *core.PackageInfo, approvedWarning string) error {
+	if err := confirmRemoval(pkg, approvedWarning); err != nil {
+		return err
 	}
-
 	if err := runUninstall(pkg); err != nil {
 		return err
 	}
@@ -1038,6 +1276,269 @@ func uninstallPackage(pkg *core.PackageInfo, shouldAssumeYes bool) error {
 
 	cliOutput().Status(dx.Success, pkg.Name+" uninstalled")
 	return nil
+}
+
+func confirmRemoval(pkg *core.PackageInfo, approvedWarning string) error {
+	warning, err := removalWarning(pkg)
+	if err != nil {
+		return err
+	}
+	needsConfirmation := warning != "" && warning != approvedWarning
+	if needsConfirmation {
+		return &removalConfirmation{warning: warning}
+	}
+	return nil
+}
+
+func removalWarning(pkg *core.PackageInfo) (string, error) {
+	users, complete, err := checkRemoval(pkg)
+	if err != nil {
+		return "", err
+	}
+	if len(users) > 0 {
+		return "", blockedRemoval(pkg, users)
+	}
+	var possible []string
+	if pkg.Tool == core.ToolHomebrew {
+		output, err := runCommandOutput("brew", "uses", "--installed", "--skip-recommended", pkg.Name)
+		possible = strings.Fields(string(output))
+		complete = complete && err == nil && len(possible) == 0
+	}
+	if complete {
+		return "", nil
+	}
+	return incompleteWarning(pkg, possible)
+}
+
+func incompleteWarning(pkg *core.PackageInfo, possible []string) (string, error) {
+	_, stored, err := loadFilteredPackages(packageListOptions{})
+	if err != nil {
+		return "", err
+	}
+	possible = append(possible, stored[pkg.Tool+"/"+pkg.Name]...)
+	slices.Sort(possible)
+	warning := fmt.Sprintf("Couldn’t check what needs %s. Remove it anyway?", packageText(pkg.Name))
+	if len(possible) > 0 {
+		warning = "Possible dependents — " + packageNames(slices.Compact(possible)) + ". " + warning
+	}
+	return warning, nil
+}
+
+func checkRemoval(pkg *core.PackageInfo) ([]string, bool, error) {
+	if err := validatePackageManagerName(pkg.Name); err != nil {
+		return nil, false, err
+	}
+	if _, err := uninstallPlan(pkg); err != nil {
+		return nil, false, err
+	}
+	return currentUsers(pkg)
+}
+
+func currentUsers(pkg *core.PackageInfo) ([]string, bool, error) {
+	switch pkg.Tool {
+	case core.ToolGo, core.ToolGoBinary:
+		if err := verifyGoBinary(pkg); err != nil {
+			return nil, false, changedInstallation(pkg)
+		}
+	case core.ToolGem:
+		return monitors.RubyGemsUsers(pkg)
+	case core.ToolNPM, core.ToolPNPM, core.ToolBun, core.ToolUV, core.ToolPip:
+		return checkInstalledUsers(pkg, pkg.Tool)
+	case core.ToolHomebrew, homebrewCaskTool:
+		return checkInstalledUsers(pkg, core.ToolHomebrew)
+	}
+	return nil, false, nil
+}
+
+func checkInstalledUsers(pkg *core.PackageInfo, tool string) ([]string, bool, error) {
+	config, err := core.LoadConfig("")
+	if err != nil {
+		return nil, false, err
+	}
+	packages, scanErr := currentPackages(config, tool)
+	if !matchingInstall(pkg, packages) {
+		return nil, false, changedInstallation(pkg)
+	}
+	noLookup := nodeManager(tool) || tool == core.ToolUV
+	if noLookup {
+		return nil, false, nil
+	}
+	return verifiedUsers(pkg, packages, config, scanErr)
+}
+
+func currentPackages(config *core.Config, tool string) ([]*core.PackageInfo, error) {
+	if tool == core.ToolHomebrew {
+		config.Tools.Homebrew.ShouldTrackCasks = true
+		return monitors.HomebrewRemovalInventory(config)
+	}
+	monitor, err := monitors.NewMonitor(tool)
+	if err != nil {
+		return nil, err
+	}
+	if err := monitor.Initialize(config); err != nil {
+		return nil, err
+	}
+	return monitor.GetInstalledPackages()
+}
+
+func verifiedUsers(pkg *core.PackageInfo, packages []*core.PackageInfo, config *core.Config, scanErr error) ([]string, bool, error) {
+	users := packageDependents(packages)[pkg.Tool+"/"+pkg.Name]
+	complete := scanErr == nil && allRequirementsKnown(packages)
+	if pkg.Tool != core.ToolHomebrew {
+		return users, complete, nil
+	}
+	launchers, checked := interpreterUsers(config, pkg, packages)
+	users = append(users, launchers...)
+	slices.Sort(users)
+	return slices.Compact(users), complete && checked, nil
+}
+
+func changedInstallation(pkg *core.PackageInfo) error {
+	name := packageText(pkg.Name)
+	message := fmt.Sprintf("The %s installation changed. Run diu scan again.", name)
+	return errors.New(message)
+}
+
+func matchingInstall(pkg *core.PackageInfo, packages []*core.PackageInfo) bool {
+	found := false
+	for _, candidate := range packages {
+		same := candidate.Name == pkg.Name && candidate.Tool == pkg.Tool
+		if !same {
+			continue
+		}
+		invalid := found || !sameInstall(pkg, candidate)
+		if invalid {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+func allRequirementsKnown(packages []*core.PackageInfo) bool {
+	for _, pkg := range packages {
+		if pkg.Dependencies == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func interpreterUsers(config *core.Config, pkg *core.PackageInfo, packages []*core.PackageInfo) ([]string, bool) {
+	targets, complete := discoverExecutableTargets(config)
+	owners, verified := runtimeProviders(targets, packages, pkg.Name)
+	var users []string
+	for _, target := range targets {
+		self := target.Package == pkg.Name && target.Tool == pkg.Tool
+		if self {
+			continue
+		}
+		owner := runtimeOwner(target, owners)
+		if owner == pkg.Tool+"/"+pkg.Name {
+			users = append(users, target.Package)
+		}
+		unresolved := owner == "" && needsRuntimeOwner(target.Tool, pkg.Name)
+		if unresolved {
+			complete = false
+		}
+	}
+	return users, complete && verified
+}
+
+func needsRuntimeOwner(tool, formula string) bool {
+	if nodeManager(tool) {
+		return true
+	}
+	isRuby := formula == "ruby" || strings.HasPrefix(formula, "ruby@")
+	needsOwner := tool == core.ToolGem && isRuby
+	return needsOwner
+}
+
+func nodeManager(tool string) bool {
+	npm := tool == core.ToolNPM || tool == core.ToolPNPM
+	isNode := npm || tool == core.ToolBun
+	return isNode
+}
+
+func runtimeProviders(targets []executableTarget, packages []*core.PackageInfo, selected string) ([]*core.PackageInfo, bool) {
+	formulas := installedFormulae(packages)
+	complete := true
+	var owners []*core.PackageInfo
+	for _, target := range targets {
+		formula := formulas[target.Package]
+		installed := target.Tool == core.ToolHomebrew && formula != nil
+		if !installed {
+			continue
+		}
+		if ownedByFormula(target, formula) {
+			owners = append(owners, packageFromExecutable(target))
+		} else if target.Package == selected {
+			complete = false
+		}
+	}
+	return owners, complete
+}
+
+func installedFormulae(packages []*core.PackageInfo) map[string]*core.PackageInfo {
+	formulas := make(map[string]*core.PackageInfo)
+	for _, item := range packages {
+		if item.Tool == core.ToolHomebrew {
+			formulas[item.Name] = item
+		}
+	}
+	return formulas
+}
+
+func ownedByFormula(target executableTarget, pkg *core.PackageInfo) bool {
+	if pkg.Path == "" {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(target.OriginalPath)
+	if err != nil {
+		return false
+	}
+	root := filepath.Join(pkg.Path, pkg.Version)
+	relative, err := filepath.Rel(root, resolved)
+	if err != nil {
+		return false
+	}
+	return filepath.IsLocal(relative)
+}
+
+func sameInstall(pkg, current *core.PackageInfo) bool {
+	match := pkg.Version != "" && pkg.Version == current.Version
+	if !match {
+		return false
+	}
+	matches := pkg.Path != "" && pkg.Path == current.Path
+	return matches
+}
+
+func blockedRemoval(pkg *core.PackageInfo, users []string) error {
+	verb := "needs"
+	if len(users) > 1 {
+		verb = "need"
+	}
+	message := fmt.Sprintf("Can’t remove %s. %s %s it.", packageText(pkg.Name), packageNames(users), verb)
+	return errors.New(message)
+}
+
+func packageNames(names []string) string {
+	return packageText(strings.Join(names, ", "))
+}
+
+func packageText(text string) string {
+	text = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, text)
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" {
+		return "—"
+	}
+	return text
 }
 
 func runUninstall(pkg *core.PackageInfo) error {
@@ -1092,8 +1593,10 @@ func deletePackageStateError(deleteErr error, closeErr error) error {
 
 const (
 	defaultListLimit             = 20
-	defaultPageSize              = 12
+	reportColumns                = 80
+	reportDescriptionWidth       = 36
 	homebrewCommandName          = "brew"
+	noAutoremove                 = "HOMEBREW_NO_AUTOREMOVE=1"
 	npmCommandName               = "npm"
 	pnpmCommandName              = "pnpm"
 	bunCommandName               = "bun"
@@ -1113,7 +1616,7 @@ const (
 	actionUninstall              = "u"
 	removeFilePlan               = "remove-file"
 	packageNameAllowedCharacters = "@._+-/"
-	packageProjectMarker         = "[->]"
+	packageProjectMarker         = "↗ "
 )
 
 func formatLastUsed(lastUsed time.Time) string {
@@ -1177,6 +1680,31 @@ func packageNameAlphaNumeric(char rune) bool {
 	return isAlnum
 }
 
+func removeGoBinary(pkg *core.PackageInfo) error {
+	if err := verifyGoBinary(pkg); err != nil {
+		return err
+	}
+	return removeGoBinaryPath(filepath.Clean(pkg.Path))
+}
+
+func verifyGoBinary(pkg *core.PackageInfo) error {
+	binaryPath, err := validateRemovableExecutablePath(pkg.Path)
+	if err != nil {
+		return err
+	}
+	if pkg.Fingerprint == "" {
+		return fmt.Errorf("go binary %s has no scan fingerprint; run diu scan before uninstalling", pkg.Name)
+	}
+	currentFingerprint, err := safefs.SHA256(binaryPath)
+	if err != nil {
+		return fmt.Errorf("failed to fingerprint %s: %w", binaryPath, err)
+	}
+	if currentFingerprint != pkg.Fingerprint {
+		return fmt.Errorf("go binary %s changed since the last scan; refusing to remove %s", pkg.Name, binaryPath)
+	}
+	return nil
+}
+
 func validateRemovableExecutablePath(path string) (string, error) {
 	if err := rejectEmptyExecutablePath(path); err != nil {
 		return "", err
@@ -1222,28 +1750,14 @@ func runCommand(name string, args ...string) error {
 	defer cancel()
 	out := cliOutput()
 	runner := dx.NewRunner(out.Stdin(), out.Stderr(), out.Stderr())
-	if err := runner.Run(ctx, name, args...); err != nil {
+	var env []string
+	if name == homebrewCommandName {
+		env = []string{noAutoremove}
+	}
+	if err := runner.RunWithEnv(ctx, env, name, args...); err != nil {
 		return fmt.Errorf("uninstall failed: %w", err)
 	}
 	return nil
-}
-
-func removeGoBinary(pkg *core.PackageInfo) error {
-	binaryPath, err := validateRemovableExecutablePath(pkg.Path)
-	if err != nil {
-		return err
-	}
-	if pkg.Fingerprint == "" {
-		return fmt.Errorf("go binary %s has no scan fingerprint; run diu scan before uninstalling", pkg.Name)
-	}
-	currentFingerprint, err := safefs.SHA256(binaryPath)
-	if err != nil {
-		return fmt.Errorf("failed to fingerprint %s: %w", binaryPath, err)
-	}
-	if currentFingerprint != pkg.Fingerprint {
-		return fmt.Errorf("go binary %s changed since the last scan; refusing to remove %s", pkg.Name, binaryPath)
-	}
-	return removeGoBinaryPath(binaryPath)
 }
 
 func removeGoBinaryPath(binaryPath string) error {
@@ -1467,6 +1981,9 @@ func goBinaryUninstallPlan(pkg *core.PackageInfo) ([]string, error) {
 }
 
 func printableUninstallPlan(pkg *core.PackageInfo, plan []string) []string {
+	if plan[0] == homebrewCommandName {
+		return append([]string{noAutoremove}, plan...)
+	}
 	if len(plan) != 1 {
 		return plan
 	}

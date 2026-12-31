@@ -3,6 +3,11 @@ package monitors
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
 
 	"github.com/yowainwright/diu/internal/core"
 )
@@ -12,10 +17,12 @@ type Monitor interface {
 	Initialize(config *core.Config) error
 	Start(ctx context.Context, eventChan chan<- *core.ExecutionRecord) error
 	Stop() error
-	//nolint:legibility // Existing monitor API uses this method name across implementations.
+	//nolint:legibility // Existing monitor API.
 	GetInstalledPackages() ([]*core.PackageInfo, error)
 	ParseCommand(cmd string, args []string) (*core.ExecutionRecord, error)
 }
+
+const metadataLimit = 1 << 20
 
 func NewMonitor(tool string) (Monitor, error) {
 	normalizedTool := core.NormalizeToolName(tool)
@@ -186,5 +193,79 @@ func newExecutionRecord(tool, cmd string, args []string) *core.ExecutionRecord {
 		Command:  cmd,
 		Args:     args,
 		Metadata: make(map[string]interface{}),
+	}
+}
+
+func metadataFile(dir, name string) []byte {
+	if !filepath.IsAbs(dir) {
+		return nil
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Stat(name)
+	if err != nil {
+		return nil
+	}
+	valid := info.Mode().IsRegular() && info.Size() <= metadataLimit
+	if !valid {
+		return nil
+	}
+	return readMetadata(root, name)
+}
+
+func readMetadata(root *os.Root, name string) []byte {
+	file, err := root.Open(name)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, metadataLimit+1))
+	invalid := err != nil || len(data) > metadataLimit
+	if invalid {
+		return nil
+	}
+	return data
+}
+
+func installedPath(root, name string) string {
+	base, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return ""
+	}
+	path, err := filepath.EvalSymlinks(filepath.Join(base, name))
+	if err != nil {
+		return ""
+	}
+	rel, err := filepath.Rel(base, path)
+	valid := err == nil && filepath.IsLocal(rel) && filepath.IsAbs(base)
+	if !valid {
+		return ""
+	}
+	return path
+}
+
+func managerOutput(env []string, name string, args ...string) ([]byte, error) {
+	if !isInventoryCommand(name) {
+		return nil, fmt.Errorf("unsupported inventory command: %s", name)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...) // #nosec G204 -- The executable is allowlisted above and inventory callers pass explicit arguments without a shell.
+	cmd.WaitDelay = time.Second
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	return cmd.Output()
+}
+
+func isInventoryCommand(name string) bool {
+	switch name {
+	case homebrewCommandName, npmCommandName, pnpmCommandName, bunCommandName, pipCommandName, pip3CommandName, uvCommandName, "go", "cargo":
+		return true
+	default:
+		return false
 	}
 }

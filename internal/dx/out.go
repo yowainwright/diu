@@ -116,7 +116,8 @@ func Hyperlink(w io.Writer, label, target string) string {
 	if target == "" {
 		return label
 	}
-	if !colorEnabled(w) {
+	useLink := interactiveOutput(w) || colorEnabled(w)
+	if !useLink {
 		return label
 	}
 	styled := Paint(w, Link, label)
@@ -157,6 +158,16 @@ func Paint(w io.Writer, tone Tone, text string) string {
 	return styled
 }
 
+func SelectedRow(w io.Writer, row string) string {
+	if !colorEnabled(w) {
+		return row
+	}
+	const background = "\x1b[48;5;238m"
+	highlighted := strings.ReplaceAll(row, ansiReset, ansiReset+background)
+	styled := background + highlighted + ansiReset
+	return styled
+}
+
 func IsTerminal(value any) bool {
 	file, ok := value.(*os.File)
 	if !ok {
@@ -190,9 +201,12 @@ func colorEnabled(w io.Writer) bool {
 	case "never":
 		return false
 	}
-	isCI := os.Getenv("CI") != ""
-	canUseColor := !isCI && IsTerminal(w)
-	return canUseColor
+	return interactiveOutput(w)
+}
+
+func interactiveOutput(w io.Writer) bool {
+	interactiveEnv := os.Getenv("TERM") != "dumb" && os.Getenv("CI") == ""
+	return interactiveEnv && IsTerminal(w)
 }
 
 func animationEnabled(w io.Writer) bool {

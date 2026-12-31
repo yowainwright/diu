@@ -3060,3 +3060,23 @@ func assertScannedMetadata(t *testing.T, store *JSONStorage, want core.PackageIn
 		t.Fatalf("metadata = %#v, want %#v", got, want)
 	}
 }
+
+func TestApplyPackageScanChangedInstall(t *testing.T) {
+	store := newTestStorage(t)
+	defer closeStorage(t, store)
+	old := core.PackageInfo{Tool: core.ToolGem, Name: "rails", Version: "1", Path: "/first", Dependencies: []string{"rake"}, UsageCount: 3}
+	updatePackage(t, store, &old)
+	current := core.PackageInfo{Tool: old.Tool, Name: old.Name, Version: old.Version, Path: "/second", UsageCount: 3}
+	if err := store.ApplyPackageScan([]*core.PackageInfo{&current}, nil, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := store.GetPackage(old.Tool, old.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongInstall := moved.Dependencies != nil || moved.Path != current.Path
+	stale := wrongInstall || moved.UsageCount != 3
+	if stale {
+		t.Fatalf("restored old install or lost usage: %#v", moved)
+	}
+}

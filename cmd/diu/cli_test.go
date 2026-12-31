@@ -97,7 +97,7 @@ func TestReadBrowserKeyDecodesTerminalKeys(t *testing.T) {
 		"q": "q", "\r": "enter", "\n": "enter", "\x1b": "escape",
 		"\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down",
 		"\x1b[5~": "pageup", "\x1b[6~": "pagedown", "\x7f": "backspace",
-		"\x08": "backspace", "\x1b[C": "", "\x1b[": "", "é": "é",
+		"\x08": "backspace", "\x1b[C": "right", "\x1bOD": "left", "\x1b[": "", "é": "é",
 		"\xc3": "�",
 	}
 	for input, want := range cases {

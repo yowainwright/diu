@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -187,7 +188,7 @@ func TestMergeExistingPackageCombinesLegacyAndCurrentGoUsage(t *testing.T) {
 func TestMergeExistingPackageDoesNotRestoreUnknownCargoRoot(t *testing.T) {
 	oldPath := filepath.Join(t.TempDir(), "bin", "rg")
 	lastUsed := time.Now().Add(-time.Hour)
-	for tool, want := range map[string]string{core.ToolCargo: "", core.ToolPipx: "", core.ToolGem: "", core.ToolNPM: oldPath} {
+	for tool, want := range map[string]string{core.ToolCargo: "", core.ToolPipx: "", core.ToolGem: "", core.ToolNPM: ""} {
 		t.Run(tool, func(t *testing.T) {
 			existing := &core.PackageInfo{Name: "ripgrep", Tool: tool, Version: "1.0.0", Path: oldPath, UsageCount: 5, LastUsed: lastUsed}
 			inventory := map[string]map[string]*core.PackageInfo{tool: {"ripgrep": existing}}
@@ -555,4 +556,326 @@ var configuredMonitorTools = []string{
 	core.ToolPip,
 	core.ToolUV,
 	core.ToolPoetry,
+}
+
+func TestCopyPackageInfoPreservesEmptyDependencies(t *testing.T) {
+	pkg := &core.PackageInfo{Dependencies: []string{}}
+	if copyPackageInfo(pkg).Dependencies == nil {
+		t.Fatal("lost known empty list")
+	}
+}
+
+func TestMergePackageDetailsSameInstall(t *testing.T) {
+	for _, tool := range []string{core.ToolCargo, core.ToolPipx, core.ToolGem, core.ToolKrew} {
+		pkg := &core.PackageInfo{Tool: tool, Version: "1", Path: "/here"}
+		old := &core.PackageInfo{Tool: tool, Version: "1", Path: "/here", Description: "CLI"}
+		mergePackageDetails(pkg, old)
+		if pkg.Description != "CLI" {
+			t.Fatalf("%s lost metadata", tool)
+		}
+	}
+}
+
+func TestRuntimeOwnerScan(t *testing.T) {
+	config, root, js := runtimeScanFixture(t)
+	store := newInventoryTestStore(t)
+	previousDeps := []string{"homebrew/node@20", "another-js-package"}
+	previous := &core.PackageInfo{Tool: core.ToolNPM, Name: "cli", Path: js, Dependencies: previousDeps}
+	updateTestPackage(t, store, previous)
+	rescanRuntimeInventory(t, config, store, root, js)
+	assertRuntimeDependencies(t, store)
+}
+
+func rescanRuntimeInventory(t *testing.T, config *core.Config, store *storage.JSONStorage, root, js string) {
+	t.Helper()
+	scanner, err := newPackageScanner(config, store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodePath := filepath.Join(root, "node")
+	node := &core.PackageInfo{Tool: core.ToolHomebrew, Name: "node", Version: "1", Path: nodePath}
+	current := &core.PackageInfo{Tool: core.ToolNPM, Name: "cli", Path: js}
+	scanner.addPackage(node)
+	scanner.addPackage(current)
+	scanner.scanExecutables()
+	if err := commitPackageScan(store, scanner.packages, scanner.scan); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertRuntimeDependencies(t *testing.T, store storage.Storage) {
+	t.Helper()
+	pkg, err := store.GetPackage(core.ToolNPM, "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := []string{"another-js-package", "homebrew/node"}
+	if !slices.Equal(pkg.Dependencies, expected) {
+		t.Fatalf("dependencies after rescan = %v", pkg.Dependencies)
+	}
+}
+
+type coverageCounts struct{ total, described, requires, empty, unknown int }
+
+func TestScanGlobalToolCoverage(t *testing.T) {
+	config := setupTestHomeConfig(t)
+	config.Monitoring.EnabledTools = core.DefaultConfig().Monitoring.EnabledTools
+	config.Tools.Homebrew.ShouldTrackCasks = true
+	config.Tools.Go.GoBin = executableFixtureDir(t, "unreleased")
+	installCoverageGo(t, config.Tools.Go.GoBin)
+	installCoverageManagers(t)
+	if err := config.Save(); err != nil {
+		t.Fatal(err)
+	}
+	scanCoverage(t, config)
+	recordCoverageUsage(t, config)
+	removeCoverageMetadata(t)
+	scanCoverage(t, config)
+	assertCoverageHistory(t, config)
+}
+
+func installCoverageManagers(t *testing.T) {
+	t.Helper()
+	t.Setenv("PNPM_HOME", t.TempDir())
+	t.Setenv("BUN_INSTALL", t.TempDir())
+	t.Setenv("UV_TOOL_BIN_DIR", t.TempDir())
+	brewRootFixture(t)
+	installCoverageBrew(t)
+	installCoverageNode(t)
+	installCoveragePython(t)
+	installCoverageGems(t)
+	_, root := krewExecutableFixture(t)
+	receipt := `{"metadata":{"name":"ctx"},"spec":{"version":"v1.2.3","shortDescription":"Switch context"}}`
+	writeCoverageFile(t, filepath.Join(root, "receipts", "ctx.yaml"), receipt)
+	_, cargo := cargoExecutableFixture(t)
+	installCoverageCrate(t, cargo)
+}
+
+func installCoverageBrew(t *testing.T) {
+	t.Helper()
+	info := strings.Replace(removalInfo, `"name":"jq"`, `"name":"jq","desc":"JSON processor"`, 1)
+	casks := `"casks":[{"token":"app","installed":"1","desc":"App","depends_on":{}}]`
+	t.Setenv("BREW_INFO", strings.Replace(info, `"casks":[]`, casks, 1))
+	prependFakeCommand(t, "brew", `#!/bin/sh
+if [ "$2" = --cask ]; then
+ [ "$SECOND_SCAN" = 1 ] && exit 2
+ printf 'app 1\nother 1\n'
+ exit 0
+fi
+`+removalBrew)
+}
+
+func installCoverageNode(t *testing.T) {
+	t.Helper()
+	for _, tool := range []string{"npm", "pnpm", "bun"} {
+		root := t.TempDir()
+		t.Setenv("FIXTURE_"+tool, root)
+		dir := filepath.Join(root, "cli")
+		writeCoverageFile(t, filepath.Join(dir, "package.json"), `{"name":"cli","version":"1","description":"Tool"}`)
+		script := `#!/bin/sh
+case "$1" in
+ list|pm) echo '{"dependencies":{"cli":{"version":"1","path":"` + dir + `"},"other":{"version":"1"}}}';;
+ *) exit 2;;
+esac
+`
+		prependFakeCommand(t, tool, script)
+	}
+}
+
+func installCoveragePython(t *testing.T) {
+	t.Helper()
+	_, px := pipxExecutableFixture(t)
+	t.Setenv("FIXTURE_PX", px)
+	metadata := "lib/python3.12/site-packages/pkg.dist-info/METADATA"
+	writeCoverageFile(t, filepath.Join(px, "venvs", "px-tools", metadata), "Name: px-tools\nVersion: 1.0.0\nSummary: Tools\n\n")
+	uv := t.TempDir()
+	writeCoverageFile(t, filepath.Join(uv, "ruff", metadata), "Name: ruff\nVersion: 1\nSummary: Lint\n\n")
+	t.Setenv("UV_TOOLS", uv)
+	prependFakeCommand(t, "uv", `#!/bin/sh
+if [ "$2" = dir ]; then echo "$UV_TOOLS"; else printf 'ruff v1\nother v2\n'; fi
+`)
+	prependFakeCommand(t, "poetry", "#!/bin/sh\nexit 0\n")
+	installCoveragePip(t)
+}
+
+func installCoveragePip(t *testing.T) {
+	t.Helper()
+	prependFakeCommand(t, "pip3", `#!/bin/sh
+case "$1" in
+ list) echo '[{"name":"rich","version":"1"},{"name":"other","version":"2"}]';;
+ inspect) [ "$SECOND_SCAN" = 1 ] && exit 2; echo '{"version":"1","installed":[{"metadata":{"name":"rich","version":"1","summary":"Text"}}]}';;
+ show) printf 'Name: rich\nVersion: 1\nRequires: other\n';;
+esac
+`)
+}
+
+const coverageCrateReceipt = `{
+  "installs": {
+    "ripgrep 14.1.1 (registry+https://github.com/rust-lang/crates.io-index)": {
+      "bins": ["rg"]
+    }
+  }
+}`
+
+func installCoverageCrate(t *testing.T, root string) {
+	t.Helper()
+	t.Setenv("CARGO_HOME", root)
+	writeCoverageFile(t, filepath.Join(root, ".crates2.json"), coverageCrateReceipt)
+	writeCoverageFile(t, filepath.Join(root, "registry/src/index.crates.io-1949cf8c6b5b557f/ripgrep-14.1.1/Cargo.toml"), "[package]")
+	prependFakeCommand(t, "cargo", `#!/bin/sh
+if [ "$1" = metadata ]; then
+ [ "$SECOND_SCAN" = 1 ] && exit 2
+ echo '{"packages":[{"name":"ripgrep","version":"14.1.1","description":"Search"}]}'
+else
+ printf 'ripgrep v14.1.1:\n    rg\ncli-tools v1.2.3:\n    tool-one\n    tool-two\n'
+fi
+`)
+}
+
+func writeCoverageFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func scanCoverage(t *testing.T, config *core.Config) {
+	t.Helper()
+	activity := cliOutput().StartActivity("Scanning")
+	defer activity.Stop()
+	if _, err := scanInventory(config, activity); err != nil {
+		t.Fatal(err)
+	}
+	store := openTestStore(t, config)
+	defer closeTestStore(t, store)
+	rows, err := store.AllPackages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for tool, want := range coverageExpected() {
+		got := countCoverage(rows[tool])
+		if got != want {
+			t.Errorf("%s totals %+v want %+v", tool, got, want)
+		}
+	}
+}
+
+func coverageExpected() map[string]coverageCounts {
+	return map[string]coverageCounts{
+		core.ToolHomebrew: {3, 1, 1, 2, 0}, homebrewCaskTool: {2, 1, 0, 1, 1},
+		core.ToolNPM: {2, 1, 0, 0, 2}, core.ToolPNPM: {2, 1, 0, 0, 2}, core.ToolBun: {2, 1, 0, 0, 2},
+		core.ToolPip: {2, 1, 1, 0, 1}, core.ToolPipx: {2, 1, 0, 0, 2}, core.ToolUV: {2, 1, 0, 0, 2},
+		core.ToolPoetry: {}, core.ToolGem: {2, 1, 0, 0, 2}, core.ToolCargo: {2, 1, 0, 0, 2},
+		core.ToolGoBinary: {2, 1, 0, 0, 2}, core.ToolKrew: {5, 1, 0, 0, 5},
+	}
+}
+
+func countCoverage(rows map[string]*core.PackageInfo) coverageCounts {
+	count := coverageCounts{total: len(rows)}
+	for _, pkg := range rows {
+		if pkg.Description != "" {
+			count.described++
+		}
+		switch {
+		case pkg.Dependencies == nil:
+			count.unknown++
+		case len(pkg.Dependencies) == 0:
+			count.empty++
+		default:
+			count.requires++
+		}
+	}
+	return count
+}
+
+func assertCoverageHistory(t *testing.T, config *core.Config) {
+	t.Helper()
+	store := openTestStore(t, config)
+	defer closeTestStore(t, store)
+	pkg, err := store.GetPackage(core.ToolHomebrew, "jq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkg.UsageCount != 7 {
+		t.Fatalf("usage=%d", pkg.UsageCount)
+	}
+	if err := confirmRemoval(pkg, ""); err == nil {
+		t.Fatal("cached results authorized removal")
+	}
+}
+
+func recordCoverageUsage(t *testing.T, config *core.Config) {
+	store := openTestStore(t, config)
+	pkg, err := store.GetPackage(core.ToolHomebrew, "jq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg.UsageCount = 7
+	updateTestPackage(t, store, pkg)
+	closeTestStore(t, store)
+
+}
+
+func runtimeScanFixture(t *testing.T) (*core.Config, string, string) {
+	t.Helper()
+	config, _ := configuredExecutableDiscovery(t)
+	root := brewRootFixture(t)
+	bin := brewNodeFixture(t, root)
+	t.Setenv("PATH", bin)
+	config.Monitoring.EnabledTools = []string{core.ToolHomebrew, core.ToolNPM}
+	js := t.TempDir()
+	config.Monitoring.Filesystem.WatchPaths = map[string][]string{core.ToolHomebrew: {bin}, core.ToolNPM: {js}}
+	writeExecutableForTest(t, filepath.Join(js, "cli"), "#!/usr/bin/env node\n")
+	return config, root, js
+}
+
+func installCoverageGems(t *testing.T) {
+	t.Helper()
+	gemExecutableFixture(t)
+	snapshot := os.Getenv("DIU_GEM_JSON")
+	other := strings.SplitN(snapshot, "[", 2)[1]
+	other = strings.ReplaceAll(other, "cli-tools", "second-tool")
+	other = strings.ReplaceAll(other, "gem-", "another-")
+	snapshot = strings.TrimSuffix(snapshot, "]}") + "," + other
+	snapshot = strings.Replace(snapshot, `"name":"cli-tools"`, `"name":"cli-tools","summary":"Tools"`, 1)
+	t.Setenv("DIU_GEM_JSON", snapshot)
+}
+
+func removeCoverageMetadata(t *testing.T) {
+	t.Helper()
+	t.Setenv("SECOND_SCAN", "1")
+	t.Setenv("BREW_INFO", "{}")
+	t.Setenv("DIU_GEM_JSON", strings.Replace(os.Getenv("DIU_GEM_JSON"), `"summary":"Tools",`, "", 1))
+	for _, tool := range []string{"npm", "pnpm", "bun"} {
+		path := filepath.Join(os.Getenv("FIXTURE_"+tool), "cli", "package.json")
+		writeCoverageFile(t, path, `{"name":"cli","version":"1"}`)
+	}
+	writeCoverageFile(t, filepath.Join(os.Getenv("KREW_ROOT"), "receipts", "ctx.yaml"), "{}")
+	metadata := "lib/python3.12/site-packages/pkg.dist-info/METADATA"
+	writeCoverageFile(t, filepath.Join(os.Getenv("FIXTURE_PX"), "venvs", "px-tools", metadata), "")
+	writeCoverageFile(t, filepath.Join(os.Getenv("UV_TOOLS"), "ruff", metadata), "")
+}
+
+func installCoverageGo(t *testing.T, bin string) {
+	t.Helper()
+	root := t.TempDir()
+	module := filepath.Join(root, "vendor", "example.org", "tool")
+	writeCoverageFile(t, filepath.Join(root, "go.mod"), "module example.org/app\ngo 1.24\nrequire example.org/tool v1.0.0\n")
+	writeCoverageFile(t, filepath.Join(root, "vendor", "modules.txt"), "# example.org/tool v1.0.0\n## explicit; go 1.24\nexample.org/tool\n")
+	writeCoverageFile(t, filepath.Join(module, "main.go"), "// Format code. More.\npackage main\nfunc main() {}\n")
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-mod=vendor", "-o", filepath.Join(bin, "renamed"), "example.org/tool")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off", "CGO_ENABLED=0")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build fixture: %v %s", err, output)
+	}
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("SOURCE_DIR", module)
+	prependFakeCommand(t, "go", `#!/bin/sh
+[ "$SECOND_SCAN" = 1 ] && exit 2
+printf '{"Path":"example.org/tool","Version":"v1.0.0","Dir":"%s"}' "$SOURCE_DIR"
+`)
 }

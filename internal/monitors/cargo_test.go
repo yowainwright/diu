@@ -278,3 +278,39 @@ func TestCargoExecutablesRejectsReceiptOutsideRoot(t *testing.T) {
 		t.Fatalf("escaped receipt accepted: %#v", binaries["rg"])
 	}
 }
+
+func TestCargoSummary(t *testing.T) {
+	cargoSummaryFixture(t)
+	prependFakeCommand(t, "cargo", `#!/bin/sh
+if [ "$1" = metadata ]; then
+ echo '{"packages":[{"name":"ripgrep","version":"1.0.0","description":"Search files"}]}'
+else
+ printf 'ripgrep v1.0.0:\n    rg\n'
+fi
+`)
+	pkgs, err := NewCargoMonitor().GetInstalledPackages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkgs[0].Description != "Search files" {
+		t.Fatalf("%#v", pkgs)
+	}
+}
+
+func cargoSummaryFixture(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CARGO_HOME", root)
+	t.Setenv("CARGO_INSTALL_ROOT", root)
+	dir := filepath.Join(root, "registry", "src", "index.crates.io-1949cf8c6b5b557f", "ripgrep-1.0.0")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	receipt := `{"installs":{"ripgrep 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)":{"bins":["rg"]}}}`
+	if err := os.WriteFile(filepath.Join(root, ".crates2.json"), []byte(receipt), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Cargo.toml"), []byte("[package]"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+}

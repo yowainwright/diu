@@ -46,6 +46,45 @@ func TestRunExecutionRecordsUnmappedExecutable(t *testing.T) {
 	}
 }
 
+func TestRunExecutionTracksSameNameAtDifferentPaths(t *testing.T) {
+	config := setupTestHomeConfig(t)
+	first := filepath.Join(t.TempDir(), "first Go", "bin", "go")
+	second := filepath.Join(t.TempDir(), "second Go", "bin", "go")
+	for _, path := range []string{first, first, second} {
+		if err := NewCommand().Execute([]string{"--executable=go", "--executable-path=" + path}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertExecutablePathUsage(t, config, first, second)
+}
+
+func assertExecutablePathUsage(t *testing.T, config *core.Config, first, second string) {
+	t.Helper()
+	store := openTestStore(t, config)
+	defer closeTestStore(t, store)
+	assertExecutableUsageAtPath(t, store, first, 2)
+	assertExecutableUsageAtPath(t, store, second, 1)
+	options := storage.QueryOptions{Package: "go"}
+	records, err := store.GetExecutions(options)
+	validHistory := err == nil && len(records) == 3
+	if !validHistory {
+		t.Fatalf("query by command name = %#v, %v; want three launches", records, err)
+	}
+}
+
+func assertExecutableUsageAtPath(t *testing.T, store storage.Storage, path string, want int) {
+	t.Helper()
+	pkg, err := store.GetPackage(core.ToolExecutable, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	correctIdentity := pkg.Path == path
+	validUsage := correctIdentity && pkg.UsageCount == want && !pkg.LastUsed.IsZero()
+	if !validUsage {
+		t.Fatalf("usage at %q = %#v; want %d", path, pkg, want)
+	}
+}
+
 func TestRunExecutionRejectsEmptyInput(t *testing.T) {
 	setupTestHomeConfig(t)
 	withStdin(t, "", func() {

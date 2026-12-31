@@ -3,7 +3,9 @@ package monitors
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -232,7 +234,7 @@ func assertPNPMSecondPackage(t *testing.T, pkg *core.PackageInfo) {
 
 	secondNameMatches := pkg.Name == "tsx"
 	secondVersionMatches := pkg.Version == "4.19.0"
-	secondPathMatches := pkg.Path == "/pnpm/tsx"
+	secondPathMatches := pkg.Path == ""
 	secondPackageMatches := secondNameMatches && secondVersionMatches && secondPathMatches
 	if !secondPackageMatches {
 		t.Fatalf("Unexpected second package: %#v", pkg)
@@ -349,7 +351,7 @@ func TestBunGetInstalledPackagesWithEmptyGlobalDirectory(t *testing.T) {
 	if _, err := exec.LookPath(bunCommandName); err != nil {
 		t.Skip("bun is not installed")
 	}
-	t.Setenv("BUN_INSTALL_GLOBAL_DIR", t.TempDir())
+	emptyBunHome(t)
 	packages, err := initializedBunMonitor(t).GetInstalledPackages()
 	if err != nil {
 		t.Fatalf("Empty global directory returned an error: %v", err)
@@ -418,4 +420,141 @@ func TestJavaScriptManagerStart(t *testing.T) {
 	if err := NewBunMonitor().(*BunMonitor).Start(context.Background(), eventChan); err != nil {
 		t.Fatalf("Bun Start failed: %v", err)
 	}
+}
+
+const nodeMetadataJSON = `{"name":"@scope/tool","version":"1.2.3","description":"A local CLI","homepage":"https://example.test/tool"}`
+
+const fakeNodeMetadataScript = `#!/bin/sh
+if [ "$1" = "root" ] && [ "$2" = "-g" ]; then
+  printf '%s\n' "$DIU_NODE_ROOT"
+  exit 0
+fi
+if [ "$1" = "list" ] || [ "$1" = "pm" ]; then
+  printf '%s\n' "$DIU_NODE_LIST"
+  exit 0
+fi
+exit 2
+`
+
+func TestNodeInstalledMetadata(t *testing.T) {
+	for _, tool := range []string{core.ToolNPM, core.ToolPNPM, core.ToolBun} {
+		t.Run(tool, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "global packages", "node_modules")
+			path := writeInstalledNodeMetadata(t, root, "@scope/tool", nodeMetadataJSON)
+			output := `{"dependencies":{"@scope/tool":{"version":"1.2.3"}}}`
+			if tool == core.ToolBun {
+				output = filepath.Dir(root) + " node_modules (1 installed)\n└── @scope/tool@1.2.3\n"
+			}
+			packages := installedNodePackages(t, tool, output, root)
+			assertInstalledNodeMetadata(t, packages, path)
+		})
+	}
+}
+
+func assertInstalledNodeMetadata(t *testing.T, packages []*core.PackageInfo, path string) {
+	t.Helper()
+	if len(packages) != 1 {
+		t.Fatalf("Installed package list changed: %#v", packages)
+	}
+	pkg := packages[0]
+	assertNodePackageIdentity(t, pkg)
+	if pkg.Description != "A local CLI" {
+		t.Fatalf("Description = %q, want installed description", pkg.Description)
+	}
+	if pkg.Homepage != "https://example.test/tool" {
+		t.Fatalf("Homepage = %q, want installed homepage", pkg.Homepage)
+	}
+	if pkg.Path != path {
+		t.Fatalf("Path = %q, want %q", pkg.Path, path)
+	}
+}
+
+func installedNodePackages(t *testing.T, tool, output, root string) []*core.PackageInfo {
+	t.Helper()
+	t.Setenv("DIU_NODE_LIST", output)
+	t.Setenv("DIU_NODE_ROOT", root)
+	prependFakeCommand(t, tool, fakeNodeMetadataScript)
+	monitor, err := NewMonitor(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packages, err := monitor.GetInstalledPackages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return packages
+}
+
+func writeInstalledNodeMetadata(t *testing.T, root, name, content string) string {
+	t.Helper()
+	path := filepath.Join(root, name)
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "package.json"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+func assertNodePackageIdentity(t *testing.T, pkg *core.PackageInfo) {
+	t.Helper()
+	hasIdentity := pkg.Name == "@scope/tool" && pkg.Version == "1.2.3"
+	if !hasIdentity {
+		t.Fatalf("Installed package identity changed: %#v", pkg)
+	}
+}
+
+func TestNodeInstalledRejectsUnverifiedPath(t *testing.T) {
+	root := t.TempDir()
+	outside := writeInstalledNodeMetadata(t, t.TempDir(), "tool", nodeMetadataJSON)
+	if err := os.Symlink(outside, filepath.Join(root, "@scope")); err != nil {
+		t.Fatal(err)
+	}
+	writeInstalledNodeMetadata(t, outside, "tool", nodeMetadataJSON)
+	listing := `{"dependencies":{"@scope/tool":{"version":"1.2.3"},"wrong":{"path":"/missing","version":"2"}}}`
+	for _, pkg := range installedNodePackages(t, "npm", listing, root) {
+		unverified := pkg.Path != "" || pkg.Description != ""
+		if unverified {
+			t.Errorf("unverified package: %#v", pkg)
+		}
+	}
+}
+
+func emptyBunHome(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("BUN_INSTALL", root)
+	t.Setenv("BUN_INSTALL_GLOBAL_DIR", filepath.Join(root, "global"))
+	t.Chdir(root)
+	if err := os.WriteFile("package.json", []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lock := `{"lockfileVersion":1,"workspaces":{"":{}},"packages":{}}`
+	if err := os.WriteFile("bun.lock", []byte(lock), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+}
+
+func TestNodeInstalledBunJSONWithoutPaths(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("GLOBAL_DIR", root)
+	path := writeInstalledNodeMetadata(t, filepath.Join(root, "node_modules"), "@scope/tool", nodeMetadataJSON)
+	prependFakeCommand(t, "bun", `#!/bin/sh
+if [ "$4" = --json ]; then
+ echo '{"dependencies":{"@scope/tool":{"version":"1.2.3"}}}'
+else
+ printf '%s node_modules (1 installed)\n' "$GLOBAL_DIR"
+fi
+`)
+	packages, err := NewBunMonitor().GetInstalledPackages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertInstalledNodeMetadata(t, packages, path)
 }

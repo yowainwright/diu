@@ -177,7 +177,12 @@ func pipxPackageInfo(name string, metadata pipxMetadata) (*core.PackageInfo, err
 	if err != nil {
 		return nil, err
 	}
-	return &core.PackageInfo{Name: name, Tool: core.ToolPipx, Version: main.Version, Path: path}, nil
+	pkg := &core.PackageInfo{Name: name, Tool: core.ToolPipx, Version: main.Version, Path: path}
+	if path != "" {
+		environment := filepath.Dir(filepath.Dir(path))
+		enrichPythonEnvironment(pkg, environment, main.Package)
+	}
+	return pkg, nil
 }
 
 func pipxInstallPath(name string, metadata pipxMetadata) (string, error) {

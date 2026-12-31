@@ -194,23 +194,29 @@ Bare `diu` and `diu manage` open the same package browser in an interactive term
 | Key | Behavior |
 | --- | --- |
 | ↑ / ↓ | Select a package |
-| Page Up / Page Down | Change pages (`p` / `n` also work) |
+| Page Up / Page Down | Move by one visible page (`p` / `n` also work) |
 | Enter | Show the selected package's details |
-| / | Search; Enter applies, Esc cancels |
-| u | Uninstall the selected package after typing its exact name to confirm |
+| / | Filter as you type. Backspace widens the results. Esc restores the previous view. |
+| u | Open the uninstall dialog for the highlighted package |
 | q | Quit |
 
-Keys respond immediately. Press Esc to return from details. `diu check` opens the same browser with uninstall disabled.
+While typing a filter, press Enter to open the first match or ↓ to focus it. Use ↑/↓ to select a different match. For example, type `/curl`, press ↓, then `u`. In the `[y/N]` dialog, press `y` to uninstall or `n`, Enter, or Esc to cancel. The same shortcut works in package details. `diu check` opens the browser in read-only mode.
+
+The list fits the terminal height and width. Resizing keeps the selected package in view. In iTerm2, ⌘-click `↗` beside a description to open the project’s website.
 
 The browser requires terminal input and stderr, with `CI` unset and `TERM` other than `dumb`.
 Outside an interactive terminal, bare `diu` prints usage; explicit `diu manage` retains its table output.
+
+Package details show what a tool needs and which installed tools need it. For example, if Homebrew reports that `jq` needs `oniguruma`, diu blocks removing `oniguruma`. Removing `jq` leaves `oniguruma` installed. “Unknown” means the manager did not provide a dependency list. “None reported” means it returned an empty list.
+
+diu checks again before removal, including tools outside the search results. If the installation changed, run `diu scan` again. If diu cannot check every dependent, the browser shows a warning. If the warning changes, the dialog asks for confirmation again. Only the browser can confirm an incomplete check. Both `--yes` and `--dry-run` stop without printing a runnable command in that case. Scripts and projects outside the inventory may still use the tool.
 
 ```sh
 diu manage --uninstall ripgrep --tool homebrew --dry-run
 ```
 
 ```text
-brew uninstall ripgrep
+HOMEBREW_NO_AUTOREMOVE=1 brew uninstall ripgrep
 ```
 
 ```sh
@@ -458,6 +464,8 @@ diu <version> (commit <commit>, built <date>)
 
 Krew tracks literal `kubectl <plugin>` commands and direct plugin executables.
 
+For commands submitted in interactive Zsh, diu uses the executable path to credit packages it can identify. Other executables appear with their own path and usage count. For example, a mise-installed `go` can appear alongside a Homebrew `go`. Literal `PATH` overrides work with both `PATH=… command` and `env PATH=… command`. When the path is uncertain, diu records the command name alone. Run `diu scan` after upgrading diu to refresh the shell integration.
+
 RubyGems command tracking supports generated wrappers and direct source links.
 Commands exposed through Ruby version-manager shims, such as rbenv, are recorded as generic executable usage.
 
@@ -489,7 +497,7 @@ cmd/diu/
 └── record/         Background recording
 ```
 
-The browser in [packages.go](cmd/diu/packages.go) uses terminal input from [cli.go](cmd/diu/cli.go). It saves terminal settings through system `stty`, reads keys after checking input readiness, and redraws in the alternate screen. It restores terminal settings on exit or handled interruption, and before exact-name uninstall confirmation and package-manager execution.
+The browser in [packages.go](cmd/diu/packages.go) uses terminal input from [cli.go](cmd/diu/cli.go). It saves terminal settings through system `stty`, reads keys after checking input readiness, and redraws in the alternate screen. The uninstall dialog stays in that screen. The browser restores terminal settings before running the package manager and on exit or handled interruption.
 
 ### Internal packages
 

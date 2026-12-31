@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/yowainwright/diu/internal/core"
@@ -222,12 +223,52 @@ func populateGoBinarySignature(pkg *core.PackageInfo) error {
 }
 
 func (s *packageScanner) scanExecutables() {
-	for _, target := range discoverExecutables(s.config) {
+	targets, _ := discoverExecutableTargets(s.config)
+	for _, target := range targets {
+		if target.isShadowed {
+			continue
+		}
 		if s.executableAlreadySeen(target) {
 			continue
 		}
-		s.addPackage(packageFromExecutable(target))
+		pkg := packageFromExecutable(target)
+		if nodeManager(pkg.Tool) {
+			pkg.Path = ""
+		}
+		s.addPackage(pkg)
 	}
+	s.recordRuntimes(targets)
+}
+
+func (s *packageScanner) recordRuntimes(targets []executableTarget) {
+	s.clearInferredRuntimes()
+	owners, _ := runtimeProviders(targets, s.packages, "")
+	for _, target := range targets {
+		if !nodeManager(target.Tool) {
+			continue
+		}
+		pkg := s.scannedPackages[target.Tool+"/"+target.Package]
+		if pkg == nil {
+			continue
+		}
+		owner := runtimeOwner(target, owners)
+		missing := owner != "" && !slices.Contains(pkg.Dependencies, owner)
+		if missing {
+			pkg.Dependencies = append(pkg.Dependencies, owner)
+		}
+	}
+}
+
+func (s *packageScanner) clearInferredRuntimes() {
+	for _, pkg := range s.packages {
+		if nodeManager(pkg.Tool) {
+			pkg.Dependencies = slices.DeleteFunc(pkg.Dependencies, isInferredRuntime)
+		}
+	}
+}
+
+func isInferredRuntime(dependency string) bool {
+	return strings.HasPrefix(dependency, core.ToolHomebrew+"/")
 }
 
 func (s *packageScanner) executableAlreadySeen(target executableTarget) bool {
@@ -316,12 +357,8 @@ func mergePackageDetails(pkg, existing *core.PackageInfo) {
 	if pkg.Version == "" {
 		pkg.Version = existing.Version
 	}
-	switch pkg.Tool {
-	case core.ToolCargo, core.ToolPipx, core.ToolGem, core.ToolKrew:
+	if pkg.Path != existing.Path {
 		return
-	}
-	if pkg.Path == "" {
-		pkg.Path = existing.Path
 	}
 	mergePackageMetadata(pkg, existing)
 }
@@ -395,7 +432,7 @@ func mergeLegacyInstallDate(combined, legacy *core.PackageInfo) {
 
 func copyPackageInfo(pkg *core.PackageInfo) *core.PackageInfo {
 	copy := *pkg
-	copy.Dependencies = append([]string(nil), pkg.Dependencies...)
+	copy.Dependencies = slices.Clone(pkg.Dependencies)
 	return &copy
 }
 
