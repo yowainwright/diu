@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -39,6 +40,21 @@ const (
 
 type HomebrewMonitor struct {
 	*BaseMonitor
+}
+
+func HomebrewRemovalInventory(config *core.Config) ([]*core.PackageInfo, error) {
+	monitor := NewHomebrewMonitor().(*HomebrewMonitor)
+	if err := monitor.Initialize(config); err != nil {
+		return nil, err
+	}
+	packages, complete, err := monitor.inventory()
+	if err != nil {
+		return packages, err
+	}
+	if !complete {
+		return packages, fmt.Errorf("incomplete Homebrew metadata")
+	}
+	return packages, nil
 }
 
 func NewHomebrewMonitor() Monitor {
@@ -183,17 +199,24 @@ func (m *HomebrewMonitor) extractPackagesFromArgs(args []string) []string {
 
 //nolint:legibility // Monitor interface requires this method name.
 func (m *HomebrewMonitor) GetInstalledPackages() ([]*core.PackageInfo, error) {
-	packages, err := m.installedPackageLists()
-	if err != nil {
-		return nil, err
+	packages, _, err := m.inventory()
+	return packages, err
+}
+
+func (m *HomebrewMonitor) inventory() ([]*core.PackageInfo, bool, error) {
+	packages, listErr := m.installedPackageLists()
+	if len(packages) == 0 {
+		return packages, false, listErr
 	}
-	installed, err := m.installedInfo()
-	if err != nil {
-		return packages, nil
+	homebrew := m.config.Tools.Homebrew
+	isFormulaOnly := listErr != nil || !homebrew.ShouldTrackCasks
+	installed, err := m.installedInfo(isFormulaOnly)
+	if err == nil {
+		metadata := append(installed.formulaPackages(), installed.caskPackages()...)
+		enrichHomebrewPackages(packages, metadata)
 	}
-	metadata := append(installed.formulaPackages(), installed.caskPackages()...)
-	enrichHomebrewPackages(packages, metadata)
-	return packages, nil
+	complete := err == nil && installed.hasDirectness()
+	return packages, complete, listErr
 }
 
 func enrichHomebrewPackages(packages, metadata []*core.PackageInfo) {
@@ -224,7 +247,7 @@ func (m *HomebrewMonitor) installedPackageLists() ([]*core.PackageInfo, error) {
 	if homebrew.ShouldTrackCasks {
 		casks, err := m.casks()
 		if err != nil {
-			return nil, err
+			return packages, err
 		}
 		packages = append(packages, casks...)
 	}
@@ -245,11 +268,15 @@ func (m *HomebrewMonitor) listPackages(cmd *exec.Cmd, tool string) ([]*core.Pack
 	if _, err := exec.LookPath(homebrewCommandName); err != nil {
 		return nil, fmt.Errorf("brew not found: %w", err)
 	}
-	output, err := cmd.Output()
+	output, err := managerOutput(nil, homebrewCommandName, cmd.Args[1:]...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list Homebrew packages: %w", err)
 	}
-	return parseHomebrewPackageList(output, tool)
+	packages, err := parseHomebrewPackageList(output, tool)
+	if len(packages) > 0 {
+		locateHomebrewPackages(packages, tool)
+	}
+	return packages, err
 }
 
 func parseHomebrewPackageList(output []byte, tool string) ([]*core.PackageInfo, error) {
@@ -295,13 +322,16 @@ type homebrewCask struct {
 	DependsOn     *homebrewCaskDependencies `json:"depends_on"`
 }
 
-func (m *HomebrewMonitor) installedInfo() (*homebrewInstalledInfo, error) {
+func (m *HomebrewMonitor) installedInfo(isFormulaOnly bool) (*homebrewInstalledInfo, error) {
 	if _, err := exec.LookPath(homebrewCommandName); err != nil {
 		return nil, fmt.Errorf("brew not found: %w", err)
 	}
 
-	cmd := exec.Command(homebrewCommandName, homebrewInfoCmd, homebrewJSONV2Arg, homebrewInstalled)
-	output, err := cmd.Output()
+	args := []string{homebrewInfoCmd, homebrewJSONV2Arg, homebrewInstalled}
+	if isFormulaOnly {
+		args = append(args, homebrewFormulaArg)
+	}
+	output, err := managerOutput(nil, homebrewCommandName, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list installed Homebrew packages: %w", err)
 	}
@@ -334,24 +364,23 @@ func (f homebrewFormula) packageInfo() *core.PackageInfo {
 }
 
 func (i homebrewInstallation) dependencies() []string {
-	if i.RuntimeDependencies == nil {
-		return nil
-	}
 	names := make([]string, 0, len(i.RuntimeDependencies))
+	uncertain := i.RuntimeDependencies == nil
 	for _, dependency := range i.RuntimeDependencies {
-		if dependency.isDirect() {
+		if uncertainDependency(dependency) {
+			uncertain = true
+			continue
+		}
+		if *dependency.DeclaredDirectly {
 			names = append(names, dependency.FullName)
 		}
 	}
+	unknown := uncertain && len(names) == 0
+	if unknown {
+		return nil
+	}
 	slices.Sort(names)
 	return slices.Compact(names)
-}
-
-func (d homebrewRuntimeDependency) isDirect() bool {
-	if d.DeclaredDirectly == nil {
-		return false
-	}
-	return *d.DeclaredDirectly
 }
 
 func latestHomebrewInstallation(installed []homebrewInstallation) (homebrewInstallation, bool) {
@@ -409,4 +438,39 @@ func (d *homebrewCaskDependencies) dependencies() []string {
 		names = append(names, homebrewCaskTool+"/"+name)
 	}
 	return names
+}
+
+func locateHomebrewPackages(packages []*core.PackageInfo, tool string) {
+	arg := "--cellar"
+	if tool == homebrewCaskTool {
+		arg = "--caskroom"
+	}
+	output, err := managerOutput(nil, homebrewCommandName, arg)
+	if err != nil {
+		return
+	}
+	root := strings.TrimSpace(string(output))
+	if !filepath.IsAbs(root) {
+		return
+	}
+	for _, pkg := range packages {
+		pkg.Path = installedPath(root, filepath.Base(pkg.Name))
+	}
+}
+
+func (i *homebrewInstalledInfo) hasDirectness() bool {
+	for _, formula := range i.Formulae {
+		if len(formula.Installed) != 1 {
+			return false
+		}
+		if slices.ContainsFunc(formula.Installed[0].RuntimeDependencies, uncertainDependency) {
+			return false
+		}
+	}
+	return true
+}
+
+func uncertainDependency(dep homebrewRuntimeDependency) bool {
+	unknown := dep.DeclaredDirectly == nil || dep.FullName == ""
+	return unknown
 }

@@ -2,6 +2,7 @@ package monitors
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -15,6 +16,12 @@ import (
 
 	"github.com/yowainwright/diu/internal/core"
 )
+
+type cargoReceipt struct {
+	Installs map[string]struct{ Bins []string }
+}
+
+const cratesSource = "registry+https://github.com/rust-lang/crates.io-index"
 
 func NewCargoMonitor() Monitor {
 	return &CargoMonitor{BaseMonitor: NewBaseMonitor(core.ToolCargo)}
@@ -34,7 +41,11 @@ func (m *CargoMonitor) ParseCommand(cmd string, args []string) (*core.ExecutionR
 //nolint:legibility // Monitor interface requires this method name.
 func (m *CargoMonitor) GetInstalledPackages() ([]*core.PackageInfo, error) {
 	binaries, err := CargoExecutables("")
-	return cargoPackages(binaries), err
+	packages := cargoPackages(binaries)
+	for _, pkg := range packages {
+		pkg.Description = cachedCargoSummary(pkg)
+	}
+	return packages, err
 }
 
 func cargoPackages(binaries map[string]*core.PackageInfo) []*core.PackageInfo {
@@ -230,4 +241,78 @@ func cargoRootHasReceipt(root string) bool {
 		}
 	}
 	return false
+}
+
+func cachedCargoSummary(pkg *core.PackageInfo) string {
+	if !cratesReceipt(pkg) {
+		return ""
+	}
+	manifest := crateManifest(pkg)
+
+	if manifest == "" {
+		return ""
+	}
+	data, err := managerOutput(nil, "cargo", "metadata", "--format-version", "1", "--no-deps", "--frozen", "--manifest-path", manifest)
+	if err != nil {
+		return ""
+	}
+	return cargoSummary(pkg, data)
+}
+
+func cratesReceipt(pkg *core.PackageInfo) bool {
+	root := filepath.Dir(filepath.Dir(pkg.Path))
+	var receipt cargoReceipt
+	if json.Unmarshal(metadataFile(root, ".crates2.json"), &receipt) != nil {
+		return false
+	}
+	prefix := pkg.Name + " " + pkg.Version + " ("
+	found := false
+	for key, item := range receipt.Installs {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if key != prefix+cratesSource+")" {
+			return false
+		}
+		found = slices.Contains(item.Bins, filepath.Base(pkg.Path))
+	}
+	return found
+}
+
+func cargoSummary(pkg *core.PackageInfo, metadata []byte) string {
+	var report struct {
+		Packages []struct{ Name, Version, Description, Source string }
+	}
+	if json.Unmarshal(metadata, &report) != nil {
+		return ""
+	}
+	if len(report.Packages) != 1 {
+		return ""
+	}
+	item := report.Packages[0]
+	sourceMatches := item.Source == "" || item.Source == cratesSource
+	match := item.Name == pkg.Name && item.Version == pkg.Version && sourceMatches
+	if !match {
+		return ""
+	}
+	return item.Description
+}
+
+func crateManifest(pkg *core.PackageInfo) string {
+	home := os.Getenv("CARGO_HOME")
+	if home == "" {
+		home = filepath.Join(os.Getenv("HOME"), ".cargo")
+	}
+	var manifest string
+	for _, registry := range []string{"index.crates.io-1949cf8c6b5b557f", "github.com-1ecc6299db9ec823", "index.crates.io-6f17d22bba15001f"} {
+		name := filepath.Join("registry", "src", registry, pkg.Name+"-"+pkg.Version, "Cargo.toml")
+		if len(metadataFile(home, name)) == 0 {
+			continue
+		}
+		if manifest != "" {
+			return ""
+		}
+		manifest = installedPath(home, name)
+	}
+	return manifest
 }

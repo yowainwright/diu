@@ -2,6 +2,8 @@ package monitors
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -486,5 +488,71 @@ func TestPythonManagerStart(t *testing.T) {
 	}
 	if err := NewUVMonitor().(*UVMonitor).Start(context.Background(), eventChan); err != nil {
 		t.Fatalf("UV Start failed: %v", err)
+	}
+}
+
+func assertPythonMetadata(t *testing.T, pkg *core.PackageInfo, description, homepage string) {
+	t.Helper()
+	isMismatch := pkg.Description != description || pkg.Homepage != homepage
+	if isMismatch {
+		t.Fatalf("metadata = (%q, %q), want (%q, %q)", pkg.Description, pkg.Homepage, description, homepage)
+	}
+}
+
+func TestPythonInstalledMetadata(t *testing.T) {
+	root := t.TempDir()
+	writePythonMetadataFixture(t, filepath.Join(root, "ruff"), "ruff", "0.5.0", "Summary: Fast Python linter.\nHome-Page: https://ruff.example\n")
+	writePythonMetadataFixture(t, filepath.Join(root, "black"), "other", "24.4.2", "Summary: Wrong package.\n")
+	t.Setenv("DIU_UV_TOOL_DIR", root)
+	script := "#!/bin/sh\nif [ \"$1\" = tool ] && [ \"$2\" = dir ]; then\n  printf '%s' \"$DIU_UV_TOOL_DIR\"\n  exit 0\nfi\n"
+	prependFakeCommand(t, uvCommandName, script+strings.TrimPrefix(fakeUVToolListScript, "#!/bin/sh\n"))
+	packages := installedPythonPackages(t, initializedUVMonitor(t))
+	assertPythonPackage(t, packages, 2, "ruff", "v0.5.0")
+	assertPythonMetadata(t, packages[0], "Fast Python linter.", "https://ruff.example")
+	assertPythonMetadata(t, packages[1], "", "")
+}
+
+func writePythonMetadataFixture(t *testing.T, environment, name, version, fields string) {
+	t.Helper()
+	directory := filepath.Join(environment, "lib", "python3.12", "site-packages", name+"-"+version+".dist-info")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	metadata := "Metadata-Version: 2.4\nName: " + name + "\nVersion: " + version + "\n" + fields + "\nPackage readme.\n"
+	if err := os.WriteFile(filepath.Join(directory, "METADATA"), []byte(metadata), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPipxGetInstalledPackagesReadsMainDistributionMetadata(t *testing.T) {
+	root := pipxInventoryFixture(t)
+	writePythonMetadataFixture(t, filepath.Join(root, "venvs", "ruff"), "ruff", "0.12.0", "Summary: Python linter.\nProject-URL: Home page, https://ruff.example\n")
+	writePythonMetadataFixture(t, filepath.Join(root, "venvs", "ruff@dev"), "ruff", "0.11.0", "Summary: Stale distribution.\n")
+	packages := installedPythonPackages(t, NewPipxMonitor())
+	assertPythonPackage(t, packages, 2, "ruff", "0.12.0")
+	assertPythonMetadata(t, packages[0], "Python linter.", "https://ruff.example")
+	if packages[0].Dependencies != nil {
+		t.Fatal("private requirements leaked")
+	}
+	assertPythonMetadata(t, packages[1], "", "")
+}
+
+func TestPipActiveRequirements(t *testing.T) {
+	script := `#!/bin/sh
+case "$1" in
+ inspect) echo '{"version":"1","installed":[{"metadata_location":"/env/requests.dist-info","metadata":{"name":"Requests","version":"2.32.0","summary":"HTTP","requires_dist":["absent; extra","rich"]}}]}'; exit 0;;
+ show) printf 'Name: Requests\nVersion: 2.32.0\nRequires: Rich\n---\nName: rich\nVersion: 13.7.0\nRequires:\n'; exit 0;;
+esac
+`
+	prependFakeCommand(t, "pip3", script+fakePip3JSONScript)
+	packages := installedPythonPackages(t, initializedPipMonitor(t))
+	assertPythonPackage(t, packages, 2, "requests", "2.32.0")
+	got := packages[0]
+	missing := got.Description != "HTTP" || got.Path != "/env/requests.dist-info"
+	if missing {
+		t.Fatalf("lost inspection: %#v", got)
+	}
+	if !slices.Equal(got.Dependencies, []string{"rich"}) {
+		t.Fatalf("requirements = %v", got.Dependencies)
 	}
 }

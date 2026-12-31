@@ -219,10 +219,28 @@ func writeCLIRealKrewArchive(t *testing.T, f *cliFixture) string {
 	return path
 }
 
+const realKrewManifest = `apiVersion: krew.googlecontainertools.github.com/v1alpha2
+kind: Plugin
+metadata:
+  name: %s
+spec:
+  version: v1.2.3
+  homepage: https://example.invalid
+  shortDescription: Offline DIU fixture
+  platforms:
+  - selector:
+      matchLabels:
+        os: linux
+        arch: %s
+    uri: https://example.invalid/plugin.zip
+    sha256: %x
+    bin: plugin
+`
+
 func installCLIRealKrewPlugin(t *testing.T, f *cliFixture, name, archive string) {
 	t.Helper()
 	digest := sha256.Sum256([]byte(readCLIFile(t, archive)))
-	manifest := fmt.Sprintf("apiVersion: krew.googlecontainertools.github.com/v1alpha2\nkind: Plugin\nmetadata:\n  name: %s\nspec:\n  version: v1.2.3\n  homepage: https://example.invalid\n  shortDescription: Offline DIU fixture\n  platforms:\n  - selector:\n      matchLabels:\n        os: linux\n        arch: %s\n    uri: https://example.invalid/plugin.zip\n    sha256: %x\n    bin: plugin\n", name, runtime.GOARCH, digest)
+	manifest := fmt.Sprintf(realKrewManifest, name, runtime.GOARCH, digest)
 	path := filepath.Join(f.home, name+".yaml")
 	writeCLIFile(t, path, manifest, 0o600)
 	result := runCLICommand(t, f.command(t, filepath.Join(f.bin, "kubectl"), "krew", "install", "--manifest="+path, "--archive="+archive, "--no-update-index"), "")
@@ -315,7 +333,7 @@ func writeCLIGemCommand(t *testing.T, f *cliFixture, root, fullName, command str
 	writeCLIFile(t, filepath.Join(root, "bin", command), wrapper, 0o700)
 }
 
-const gemToolsEntry = `{"name":"cli-tools","version":"2.0.0","root":"/gem-home","path":"/gem-home/gems/cli-tools-2.0.0","platform":"ruby","default":false,"executables":[
+const gemToolsEntry = `{"name":"cli-tools","version":"2.0.0","root":"/gem-home","path":"/gem-home/gems/cli-tools-2.0.0","platform":"ruby","default":false,"required_by":[],"executables":[
   {"name":"gem-one","path":"/gem-home/gems/cli-tools-2.0.0/bin/gem-one"},
   {"name":"gem-two","path":"/gem-home/gems/cli-tools-2.0.0/bin/gem-two"}
 ]}`

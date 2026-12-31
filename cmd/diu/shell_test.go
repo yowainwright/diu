@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -38,10 +39,76 @@ func TestRenderZshIntegrationIncludesUnmappedCommandFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertShellIntegrationContains(t, contents,
-		`_diu_record_unmapped "$invocation" "$prefix"`,
-		`"--executable=${1:t}"`,
-		`builtin whence "$lookup" -- "$1"`,
+		`_diu_record_unmapped "$3" "$resolved"`,
+		`"--executable=$1" "--executable-path=$2"`,
+		`builtin whence -p -- "$1"`,
 	)
+}
+
+func TestZshAttributesLaunchesByResolvedPath(t *testing.T) {
+	miseDir := executableFixtureDir(t, "go")
+	root := t.TempDir()
+	first := fixtureBrewGo(t, root, "go", "stable")
+	second := fixtureBrewGo(t, root, "go@1.26", "versioned Go")
+	path := strings.Join([]string{miseDir, filepath.Dir(first), filepath.Dir(second), os.Getenv("PATH")}, ":")
+	t.Setenv("PATH", path)
+	targets := make(map[string]executableTarget)
+	addExecutableEntry(targets, core.ToolHomebrew, filepath.Dir(first), "go")
+	addExecutableEntry(targets, core.ToolHomebrew, filepath.Dir(second), "go")
+	assertZshGoAttribution(t, targets, first, second, filepath.Join(miseDir, "go"))
+}
+
+func fixtureBrewGo(t *testing.T, root, name, prefix string) string {
+	t.Helper()
+	path := filepath.Join(root, "Cellar", name, "1", "bin", "go")
+	link := filepath.Join(root, prefix, "bin", "go")
+	for _, dir := range []string{filepath.Dir(path), filepath.Dir(link)} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeExecutableForTest(t, path, "#!/bin/sh\nexit 0\n")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	return link
+}
+
+func assertZshGoAttribution(t *testing.T, targets map[string]executableTarget, first, second, mise string) {
+	t.Helper()
+	source, err := renderZshIntegration(slices.Collect(maps.Values(targets)), "/unused/integration.zsh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mise, err = filepath.EvalSymlinks(mise)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listeners := "go() { command go \"$@\"; }\n_diu_emit_record() { print -r -- \"$2\"; }\n_diu_record_unmapped() { print -r -- \"${2:-$1}\"; }\n"
+	commands := strings.Join([]string{"go version", zshSingleQuote(first), zshSingleQuote(second)}, "; ")
+	assertZshRecordedPackages(t, source, listeners, commands, mise+"\n\"go\"\n\"go@1.26\"")
+	assertZshPathOverrides(t, source, listeners, filepath.Dir(second), mise)
+}
+
+func assertZshPathOverrides(t *testing.T, source, listeners, alternateDir, mise string) {
+	t.Helper()
+	override := "PATH=" + zshSingleQuote(alternateDir)
+	quotedEnv := "env -- " + zshSingleQuote("PATH="+alternateDir)
+	for _, prefix := range []string{override, "env -i -- " + override, quotedEnv, "/usr/bin/env " + override} {
+		assertZshRecordedPackages(t, source, listeners, prefix+" go version; go version", "\"go@1.26\"\n"+mise)
+	}
+	for _, prefix := range []string{`PATH="$(false)"`, "env -u PATH", "env -i", "sudo -u nobody", "command -p"} {
+		assertZshRecordedPackages(t, source, listeners, prefix+" go version; go version", "go\n"+mise)
+	}
+	assertZshRecordedPackages(t, source, listeners, override+"; go version", "go")
+	assertZshRecordedPackages(t, source, listeners, `env -i "$(print -r -- go)" version`, "")
+}
+
+func assertZshRecordedPackages(t *testing.T, source, listeners, submitted, want string) {
+	t.Helper()
+	if got := probeZshSubmission(t, source, submitted, listeners); got != want {
+		t.Fatalf("%s recorded %q, want %q", submitted, got, want)
+	}
 }
 
 func TestZshKrewDispatch(t *testing.T) {
@@ -103,19 +170,25 @@ func krewDispatchCases() map[string]string {
 func krewEnvironmentDispatchCases() map[string]string {
 	return map[string]string{
 		"KREW_ROOT=/other kubectl ctx; kubectl ctx": "generic\n\"ctx\"",
-		"FOO=x true && kubectl ctx":                 "generic\n\"ctx\"",
+		"FOO=x true && kubectl ctx":                 `"ctx"`,
 		"FOO=x; kubectl ctx":                        `"ctx"`,
 	}
 }
 
 func parseKrewSubmitted(t *testing.T, source, submitted string) string {
 	t.Helper()
+	listeners := "_diu_emit_record() { print -r -- \"$2\"; }\n_diu_record_unmapped() { print generic; }\n"
+	return probeZshSubmission(t, source, submitted, listeners)
+}
+
+func probeZshSubmission(t *testing.T, source, submitted, listeners string) string {
+	t.Helper()
 	zsh, err := exec.LookPath("zsh")
 	if err != nil {
 		t.Skip("zsh is unavailable")
 	}
 	script := "typeset -gi _DIU_IN_PREEXEC=1\n" + source
-	script += "\n_diu_emit_record() { print -r -- \"$2\"; }\n_diu_record_unmapped() { print generic; }\n"
+	script += "\n" + listeners
 	script += "probe() { local submitted=" + zshSingleQuote(submitted) + "\n"
 	script += "local command_position=1 command_prefix='' command_lookup=0 skip_prefix_argument=0 skip_redirection_target=0 loop_header=0 case_header=0 case_pattern=0 case_depth=0 exec_prefix=0 skip_exec_argument=0\n_diu_parse_submitted\n}\nprobe\ntrue\n"
 	output, err := exec.CommandContext(t.Context(), zsh, "-df", "-c", script).CombinedOutput()

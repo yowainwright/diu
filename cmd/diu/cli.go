@@ -28,13 +28,17 @@ type command = dx.Command
 type flag = dx.Flag
 
 type browserTerminal struct {
-	file  *os.File
-	state string
-	ctx   context.Context
-	stop  context.CancelFunc
+	file    *os.File
+	state   string
+	ctx     context.Context
+	stop    context.CancelFunc
+	resizes chan os.Signal
+	rows    int
+	columns int
 }
 
 var errBrowserIdle = errors.New("waiting for browser key")
+var errBrowserResize = errors.New("terminal resized")
 
 func startBrowserTerminal() (*browserTerminal, error) {
 	if !isTerminal() {
@@ -67,6 +71,9 @@ func (t *browserTerminal) resume() error {
 		return nil
 	}
 	t.ctx, t.stop = signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	t.resizes = make(chan os.Signal, 1)
+	signal.Notify(t.resizes, syscall.SIGWINCH)
+	t.rows = 0
 	_, err := browserStty(t.file, "-icanon", "-echo", "min", "1", "time", "0")
 	return err
 }
@@ -76,13 +83,39 @@ func (t *browserTerminal) restore() error {
 		return nil
 	}
 	_, err := browserStty(t.file, t.state)
+	signal.Stop(t.resizes)
 	t.stop()
 	return err
+}
+
+func (t *browserTerminal) dimensions() (int, int) {
+	const defaultRows, defaultColumns = 24, 80
+	if t == nil {
+		return defaultRows, defaultColumns
+	}
+	if t.rows > 0 {
+		return t.rows, t.columns
+	}
+	value, _ := browserStty(t.file, "size")
+	var rows, columns int
+	_, err := fmt.Sscan(value, &rows, &columns)
+	isInvalid := err != nil || min(rows, columns) < 1
+	if isInvalid {
+		rows, columns = defaultRows, defaultColumns
+	}
+	t.rows, t.columns = rows, columns
+	return rows, columns
 }
 
 func (t *browserTerminal) Read(p []byte) (int, error) {
 	if err := t.ctx.Err(); err != nil {
 		return 0, err
+	}
+	select {
+	case <-t.resizes:
+		t.rows = 0
+		return 0, errBrowserResize
+	default:
 	}
 	isReady, err := browserInputReady(t.file, 100*time.Millisecond)
 	if err != nil {
@@ -189,7 +222,7 @@ func browserRuneKey(value rune) string {
 }
 
 func readBrowserEscape(reader *bufio.Reader) (string, error) {
-	first, err := reader.ReadByte()
+	first, err := readEscapeByte(reader)
 	isIncomplete := errors.Is(err, io.EOF) || errors.Is(err, errBrowserIdle)
 	if isIncomplete {
 		return "escape", nil
@@ -202,6 +235,15 @@ func readBrowserEscape(reader *bufio.Reader) (string, error) {
 		return "escape", reader.UnreadByte()
 	}
 	return readBrowserSequence(reader)
+}
+
+func readEscapeByte(reader *bufio.Reader) (byte, error) {
+	for {
+		value, err := reader.ReadByte()
+		if !errors.Is(err, errBrowserResize) {
+			return value, err
+		}
+	}
 }
 
 func readBrowserSequence(reader *bufio.Reader) (string, error) {
@@ -233,7 +275,7 @@ func incompleteBrowserSequence(err error) (string, error) {
 func readBrowserSequenceByte(reader *bufio.Reader) (byte, error) {
 	const maxIdleReads = 3
 	for range maxIdleReads {
-		value, err := reader.ReadByte()
+		value, err := readEscapeByte(reader)
 		if !errors.Is(err, errBrowserIdle) {
 			return value, err
 		}
@@ -247,6 +289,10 @@ func browserSequenceKey(sequence string) string {
 		return "up"
 	case "B":
 		return "down"
+	case "C":
+		return "right"
+	case "D":
+		return "left"
 	case "5~":
 		return "pageup"
 	case "6~":

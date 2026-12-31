@@ -173,3 +173,9 @@ func runWithIsolatedHome(m *testing.M) int {
 	}
 	return m.Run()
 }
+
+func TestCLICommandHelpRemoval(t *testing.T) {
+	for _, args := range [][]string{{"help", "manage"}, {"manage", "--help"}} {
+		assertOutputContains(t, commandHelpOutput(t, args), "complete dependency check")
+	}
+}

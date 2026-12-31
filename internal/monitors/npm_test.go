@@ -512,3 +512,18 @@ func assertNPMFallbackPackages(t *testing.T, packages []*core.PackageInfo) {
 		t.Fatalf("Unexpected fallback packages: %#v", packages)
 	}
 }
+
+func TestNPMAbsentDependencies(t *testing.T) {
+	prependFakeCommand(t, "npm", `#!/bin/sh
+echo '{"dependencies":{"missing":{"version":"1"},"empty":{"version":"1","dependencies":{}}}}'
+`)
+	packages, err := NewNPMMonitor().GetInstalledPackages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := packagesByName(packages)
+	merged := byName["missing"].Dependencies != nil || byName["empty"].Dependencies == nil
+	if merged {
+		t.Fatal("unknown and none merged")
+	}
+}

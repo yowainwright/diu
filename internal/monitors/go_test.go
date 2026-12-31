@@ -2,6 +2,7 @@ package monitors
 
 import (
 	"context"
+	"debug/buildinfo"
 	"os"
 	"path/filepath"
 	"testing"
@@ -499,16 +500,14 @@ func TestGoGetBinaryVersionDoesNotExecuteBinary(t *testing.T) {
 	binaryPath := filepath.Join(tempDir, "tool")
 	markerPath := filepath.Join(tempDir, "executed")
 	script := "#!/bin/sh\ntouch " + markerPath + "\n"
-	if err := os.WriteFile(binaryPath, []byte(script), core.PrivateFileMode); err != nil {
-		t.Fatalf("Failed to write binary: %v", err)
+	if err := os.WriteFile(binaryPath, []byte(script), core.OwnerExecutableMode); err != nil {
+		t.Fatal(err)
 	}
-	if err := os.Chmod(binaryPath, core.OwnerExecutableMode); err != nil {
-		t.Fatalf("Failed to chmod binary: %v", err)
-	}
-
 	monitor := NewGoMonitor().(*GoMonitor)
-	if _, err := monitor.binaryVersion(binaryPath); err == nil {
-		t.Fatal("binaryVersion should reject a non-Go binary")
+	pkg := &core.PackageInfo{Path: binaryPath}
+	monitor.addGoBinaryVersion(pkg)
+	if pkg.Version != "" {
+		t.Fatal("non-Go binary received a version")
 	}
 	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
 		t.Fatalf("binary was executed, marker stat error = %v", err)
@@ -561,5 +560,26 @@ func TestGoGetInstalledPackages(t *testing.T) {
 
 	if packages == nil {
 		t.Fatal("Expected non-nil packages")
+	}
+}
+
+func TestGoCommandSummary(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "cmd", "fmt")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	src := []byte("// Format code. See examples.\npackage main\n")
+	if err := os.WriteFile(filepath.Join(dir, "renamed.go"), src, 0600); err != nil {
+		t.Fatal(err)
+	}
+	info := &buildinfo.BuildInfo{Path: "example.org/tools/cmd/fmt"}
+	info.Main.Path = "example.org/tools"
+	info.Main.Version = "v1.0.0"
+	if got := goCommandSummary(info, root); got != "Format code." {
+		t.Fatalf("summary = %q", got)
+	}
+	if goCommandSummary(info, t.TempDir()) != "" {
+		t.Fatal("missing source")
 	}
 }

@@ -130,3 +130,20 @@ func assertCommandStartExitCode(t *testing.T, err error) {
 		t.Fatalf("ExitCode = %d, %v", code, ok)
 	}
 }
+
+func TestRunnerScopedEnvironment(t *testing.T) {
+	t.Setenv("DIU_SCOPE", "parent")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	var output bytes.Buffer
+	runner := dx.NewRunner(nil, &output, nil)
+	if err := runner.RunWithEnv(ctx, []string{"DIU_SCOPE=child"}, "sh", "-c", `printf %s "$DIU_SCOPE"`); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Run(ctx, "sh", "-c", `printf %s "$DIU_SCOPE"`); err != nil {
+		t.Fatal(err)
+	}
+	if output.String() != "childparent" {
+		t.Fatal(output.String())
+	}
+}

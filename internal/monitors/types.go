@@ -63,16 +63,39 @@ type rubyGemsSnapshot struct {
 }
 
 type rubyGemPackage struct {
-	Name        string              `json:"name"`
-	Version     string              `json:"version"`
-	Root        string              `json:"root"`
-	Path        string              `json:"path"`
-	Platform    string              `json:"platform"`
-	IsDefault   *bool               `json:"default"`
-	Executables []rubyGemExecutable `json:"executables"`
+	RequiredBy   []string            `json:"required_by"`
+	IsIncomplete bool                `json:"incomplete"`
+	Summary      string              `json:"summary"`
+	Homepage     string              `json:"homepage"`
+	Dependencies []string            `json:"dependencies"`
+	Name         string              `json:"name"`
+	Version      string              `json:"version"`
+	Root         string              `json:"root"`
+	Path         string              `json:"path"`
+	Platform     string              `json:"platform"`
+	IsDefault    *bool               `json:"default"`
+	Executables  []rubyGemExecutable `json:"executables"`
 }
 
 type rubyGemExecutable struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
+}
+
+type pythonPackageJSON struct {
+	Name        string   `json:"name"`
+	Version     string   `json:"version"`
+	Summary     string   `json:"summary"`
+	Homepage    string   `json:"home_page"`
+	ProjectURLs []string `json:"project_url"`
+}
+
+type pythonInspectReport struct {
+	Version   string              `json:"version"`
+	Installed []pythonInspectItem `json:"installed"`
+}
+
+type pythonInspectItem struct {
+	Path     string            `json:"metadata_location"`
+	Metadata pythonPackageJSON `json:"metadata"`
 }

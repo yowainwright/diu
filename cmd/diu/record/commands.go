@@ -32,6 +32,7 @@ const (
 func NewCommand() *dx.Command {
 	var shouldUseBackground bool
 	var executable string
+	var executablePath string
 	cmd := &dx.Command{
 		Use:      "record",
 		Short:    "Record an execution event from stdin",
@@ -40,6 +41,7 @@ func NewCommand() *dx.Command {
 	}
 	cmd.Flags().BoolVar(&shouldUseBackground, "background", defaultBackgroundEnabled, "Admit bounded background recording")
 	cmd.Flags().StringVar(&executable, "executable", "", "Record an unmapped executable launch")
+	cmd.Flags().StringVar(&executablePath, "executable-path", "", "Identify the unmapped executable by its resolved path")
 	return cmd
 }
 
@@ -61,14 +63,29 @@ func RunExecution(cmd *dx.Command, _ []string) error {
 
 func launchAttemptInput(cmd *dx.Command) (io.Reader, error) {
 	name, _ := cmd.Flags().GetString("executable")
+	path, _ := cmd.Flags().GetString("executable-path")
 	if name == "" {
+		if path != "" {
+			return nil, fmt.Errorf("--executable-path requires --executable")
+		}
 		return dx.TerminalOut().Stdin(), nil
+	}
+	return executableLaunchInput(name, path)
+}
+
+func executableLaunchInput(name, path string) (io.Reader, error) {
+	identity := name
+	if path != "" {
+		if !filepath.IsAbs(path) {
+			return nil, fmt.Errorf("executable path must be absolute")
+		}
+		identity = filepath.Clean(path)
 	}
 	record := core.ExecutionRecord{
 		Kind:             core.ExecutionKindLaunchAttempt,
 		Tool:             core.ToolExecutable,
 		Command:          name,
-		PackagesAffected: []string{name},
+		PackagesAffected: []string{identity},
 		Metadata:         map[string]interface{}{"executable": name},
 	}
 	payload, err := json.Marshal(record)

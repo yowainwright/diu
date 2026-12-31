@@ -5,11 +5,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/yowainwright/diu/internal/core"
 )
+
+func discoverExecutables(config *core.Config) []executableTarget {
+	targets, _ := discoverExecutableTargets(config)
+	return slices.DeleteFunc(targets, func(target executableTarget) bool { return target.isShadowed })
+}
 
 func TestPackageNameForExecutable(t *testing.T) {
 	for _, test := range packageNameForExecutableCases {
@@ -411,7 +417,9 @@ func TestAddToolExecutableDirsSkipsDisabledProbe(t *testing.T) {
 		return ""
 	}
 	for _, tool := range configuredMonitorTools {
-		addToolExecutableDirs(config, targets, tool, probe)
+		if err := addToolExecutableDirs(config, targets, tool, probe); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if len(targets) != 0 {
 		t.Fatalf("disabled tools added executable targets: %#v", targets)
@@ -430,7 +438,9 @@ func TestAddToolExecutableDirsUsesEnabledProbeAndWatchPaths(t *testing.T) {
 		probeCalls++
 		return primaryDir
 	}
-	addToolExecutableDirs(config, targets, core.ToolPNPM, probe)
+	if err := addToolExecutableDirs(config, targets, core.ToolPNPM, probe); err != nil {
+		t.Fatal(err)
+	}
 	if probeCalls != 1 {
 		t.Fatalf("enabled tool probe calls = %d, want 1", probeCalls)
 	}
@@ -452,7 +462,9 @@ func TestAddGoExecutableDirsUsesConfiguredGoBin(t *testing.T) {
 	config.Monitoring.EnabledTools = []string{core.ToolGo}
 	config.Tools.Go.GoBin = dir
 	targets := make(map[string]executableTarget)
-	addGoExecutableDirs(config, targets)
+	if err := addGoExecutableDirs(config, targets); err != nil {
+		t.Fatal(err)
+	}
 	assertExecutableTargetPresent(t, targets, "go-tool", core.ToolGoBinary)
 }
 
@@ -460,7 +472,9 @@ func TestAddGoExecutableDirsSkipsDisabledTool(t *testing.T) {
 	config := core.DefaultConfig()
 	config.Monitoring.EnabledTools = nil
 	targets := make(map[string]executableTarget)
-	addGoExecutableDirs(config, targets)
+	if err := addGoExecutableDirs(config, targets); err != nil {
+		t.Fatal(err)
+	}
 	if len(targets) != 0 {
 		t.Fatalf("disabled Go executable targets = %#v", targets)
 	}
@@ -955,5 +969,63 @@ func TestCommandOutputErrorOmitsEmptyPrefix(t *testing.T) {
 	err := commandOutputError("", errors.New("failed"))
 	if err.Error() != "failed" {
 		t.Fatalf("commandOutputError = %q, want failed", err)
+	}
+}
+
+func TestExecutableDiscoveryIncomplete(t *testing.T) {
+	config, dir := configuredExecutableDiscovery(t)
+	watch := config.Monitoring.Filesystem.WatchPaths
+	watch[core.ToolHomebrew] = []string{t.TempDir()}
+	targets, complete := discoverExecutableTargets(config)
+	badEmpty := !complete || len(targets) != 0
+	if badEmpty {
+		t.Fatal("empty directory marked incomplete")
+	}
+	denied := t.TempDir()
+	if err := os.Chmod(denied, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(denied, 0700) })
+	watch[core.ToolHomebrew] = []string{dir, denied}
+	targets, complete = discoverExecutableTargets(config)
+	lostPartial := complete || len(targets) != 1
+	if lostPartial {
+		t.Fatal("lost partial discovery")
+	}
+}
+
+func TestRuntimeOwner(t *testing.T) {
+	bin := executableFixtureDir(t, "node")
+	t.Setenv("PATH", bin)
+	path := filepath.Join(bin, "cli")
+	writeExecutableForTest(t, path, "#!/usr/bin/env node\n")
+	node := &core.PackageInfo{Tool: core.ToolHomebrew, Name: "node", Path: filepath.Join(bin, "node")}
+	target := executableTarget{Tool: core.ToolNPM, Package: "cli", OriginalPath: path}
+	installed := []*core.PackageInfo{node}
+	if got := runtimeOwner(target, installed); got != "homebrew/node" {
+		t.Fatalf("node owner = %q", got)
+	}
+	other := &core.PackageInfo{Tool: core.ToolHomebrew, Name: "node@20", Path: node.Path}
+	if runtimeOwner(target, append(installed, other)) != "" {
+		t.Fatal("ambiguous owner")
+	}
+	t.Setenv("PATH", executableFixtureDir(t, "node"))
+	if runtimeOwner(target, installed) != "" {
+		t.Fatal("private runtime counted")
+	}
+}
+
+func TestExecutableDiscoveryAbsentOptionalManager(t *testing.T) {
+	config, dir := configuredExecutableDiscovery(t)
+	config.Monitoring.EnabledTools = []string{core.ToolHomebrew, core.ToolNPM}
+	t.Setenv("PATH", dir)
+	_, complete := discoverExecutableTargets(config)
+	if !complete {
+		t.Fatal("absent npm treated as a failed active installation")
+	}
+	writeExecutableForTest(t, filepath.Join(dir, "npm"), "#!/bin/sh\nexit 2\n")
+	_, complete = discoverExecutableTargets(config)
+	if complete {
+		t.Fatal("failed active npm probe ignored")
 	}
 }

@@ -423,7 +423,7 @@ func TestHomebrewDoesNotAssumeUnmarkedDependenciesAreDirect(t *testing.T) {
 	if err := json.Unmarshal(data, &installation); err != nil {
 		t.Fatal(err)
 	}
-	if got := installation.dependencies(); len(got) != 0 {
+	if got := installation.dependencies(); got != nil {
 		t.Fatalf("unconfirmed dependency shown as direct: %v", got)
 	}
 }
@@ -514,7 +514,8 @@ func TestHomebrewRejectsInvalidInstalledInfo(t *testing.T) {
 	config.Tools.Homebrew.ShouldTrackCasks = false
 	monitor := initializedHomebrewMonitor(t, config)
 
-	if _, err := monitor.installedInfo(); err == nil {
+	isFormulaOnly := true
+	if _, err := monitor.installedInfo(isFormulaOnly); err == nil {
 		t.Fatal("installedInfo should reject invalid Homebrew JSON")
 	}
 }
@@ -525,4 +526,31 @@ if [ "$1" = "info" ] && [ "$2" = "--json=v2" ] && [ "$3" = "--installed" ]; then
   exit 0
 fi
 exit 2
+`
+
+func TestHomebrewPartialInventory(t *testing.T) {
+	script := fakeHomebrewFormulaOnlyScript + fakeHomebrewMetadataScript
+	script += fakeHomebrewCaskFailureScript + fakeHomebrewListScript
+	prependFakeCommand(t, homebrewCommandName, script)
+	monitor := initializedHomebrewMonitor(t, testHomebrewConfig())
+	packages, err := monitor.GetInstalledPackages()
+	if err == nil {
+		t.Fatal("cask list failure was lost after formula enrichment")
+	}
+	if len(packages) != 1 {
+		t.Fatalf("formula inventory was discarded: %#v", packages)
+	}
+	assertDetectedJQPackage(t, packages[0])
+}
+
+const fakeHomebrewFormulaOnlyScript = `#!/bin/sh
+if [ "$1" = "info" ] && [ "$4" != "--formula" ]; then
+  exit 3
+fi
+`
+
+const fakeHomebrewCaskFailureScript = `#!/bin/sh
+if [ "$1" = "list" ] && [ "$2" = "--cask" ]; then
+  exit 2
+fi
 `

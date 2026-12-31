@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +16,15 @@ import (
 	"github.com/yowainwright/diu/internal/core"
 	"github.com/yowainwright/diu/internal/helpers"
 )
+
+type nodePackageMetadata struct {
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	Description string `json:"description"`
+	Homepage    string `json:"homepage"`
+}
+
+var nodeName = regexp.MustCompile(`^(@[a-zA-Z0-9_~-][a-zA-Z0-9_.~-]*/)?[a-zA-Z0-9_~][a-zA-Z0-9_.~-]*$`)
 
 const (
 	pnpmCommandName = "pnpm"
@@ -45,18 +57,19 @@ func (m *PNPMMonitor) ParseCommand(cmd string, args []string) (*core.ExecutionRe
 
 //nolint:legibility // Monitor interface requires this method name.
 func (m *PNPMMonitor) GetInstalledPackages() ([]*core.PackageInfo, error) {
-	output, err := exec.Command(pnpmCommandName, "list", jsGlobalShortFlag, "--depth=0", "--json").Output()
+	output, err := managerOutput(nil, pnpmCommandName, "list", jsGlobalShortFlag, "--depth=0", "--json")
 	if err == nil && len(output) > 0 {
 		if packages, parseErr := parseNodePackageJSON(core.ToolPNPM, output); parseErr == nil {
-			return packages, nil
+			return nodePackagesWithMetadata(core.ToolPNPM, packages, output), nil
 		}
 	}
 
-	output, err = exec.Command(pnpmCommandName, "list", jsGlobalShortFlag, "--depth=0").Output()
+	output, err = managerOutput(nil, pnpmCommandName, "list", jsGlobalShortFlag, "--depth=0")
 	if err != nil {
 		return nil, globalPackageListError(pnpmCommandName, err)
 	}
-	return parseSimplePackageLines(core.ToolPNPM, string(output)), nil
+	packages := parseSimplePackageLines(core.ToolPNPM, string(output))
+	return nodePackagesWithMetadata(core.ToolPNPM, packages, output), nil
 }
 
 type BunMonitor struct {
@@ -82,21 +95,128 @@ func (m *BunMonitor) ParseCommand(cmd string, args []string) (*core.ExecutionRec
 
 //nolint:legibility // Monitor interface requires this method name.
 func (m *BunMonitor) GetInstalledPackages() ([]*core.PackageInfo, error) {
-	output, err := exec.Command(bunCommandName, "pm", "ls", jsGlobalShortFlag, "--json").Output()
+	output, err := managerOutput(nil, bunCommandName, "pm", "ls", jsGlobalShortFlag, "--json")
 	if err == nil && len(output) > 0 {
 		if packages, parseErr := parseNodePackageJSON(core.ToolBun, output); parseErr == nil {
-			return packages, nil
+			return nodePackagesWithMetadata(core.ToolBun, packages, output), nil
 		}
 	}
 
-	output, err = exec.Command(bunCommandName, "pm", "ls", jsGlobalShortFlag).Output()
+	output, err = managerOutput(nil, bunCommandName, "pm", "ls", jsGlobalShortFlag)
 	if err != nil {
 		if len(output) == 0 && missingBunGlobalManifest(err) {
 			return nil, nil
 		}
 		return nil, globalPackageListError(bunCommandName, err)
 	}
-	return parseSimplePackageLines(core.ToolBun, string(output)), nil
+	packages := parseSimplePackageLines(core.ToolBun, string(output))
+	return nodePackagesWithMetadata(core.ToolBun, packages, output), nil
+}
+
+func nodePackagesWithMetadata(tool string, packages []*core.PackageInfo, output []byte) []*core.PackageInfo {
+	root := nodeGlobalPackageRoot(tool, packages, output)
+	for _, pkg := range packages {
+		path := nodeInstalledPackagePath(pkg, root)
+		pkg.Path = ""
+		if path != "" {
+			applyInstalledNodeMetadata(pkg, path)
+		}
+	}
+	return packages
+}
+
+func nodeGlobalPackageRoot(tool string, packages []*core.PackageInfo, listing []byte) string {
+	missingPath := slices.ContainsFunc(packages, func(pkg *core.PackageInfo) bool {
+		return absoluteNodePackagePath(pkg.Path) == ""
+	})
+	if !missingPath {
+		return ""
+	}
+	if tool == core.ToolBun {
+		return bunGlobalPackageRoot(listing)
+	}
+	output, err := managerOutput(nil, tool, "root", jsGlobalShortFlag)
+	if err != nil {
+		return ""
+	}
+	return absoluteNodePackagePath(strings.TrimSpace(string(output)))
+}
+
+func bunGlobalPackageRoot(output []byte) string {
+	if json.Valid(output) {
+		listing, err := managerOutput(nil, bunCommandName, "pm", "ls", jsGlobalShortFlag)
+		if err != nil {
+			return ""
+		}
+		output = listing
+	}
+	line, _, _ := strings.Cut(string(output), "\n")
+	path, _, found := strings.Cut(line, " node_modules (")
+	if !found {
+		return ""
+	}
+	path = absoluteNodePackagePath(path)
+	if path == "" {
+		return ""
+	}
+	return filepath.Join(path, npmNodeModulesMarker)
+}
+
+func nodeInstalledPackagePath(pkg *core.PackageInfo, root string) string {
+	if !validNodePackageName(pkg.Name) {
+		return ""
+	}
+	path := absoluteNodePackagePath(pkg.Path)
+	if path != "" {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return ""
+		}
+		return resolved
+	}
+	if root == "" {
+		return ""
+	}
+	return installedPath(root, pkg.Name)
+}
+
+func absoluteNodePackagePath(path string) string {
+	if !filepath.IsAbs(path) {
+		return ""
+	}
+	if strings.ContainsAny(path, "\r\n\x00") {
+		return ""
+	}
+	return filepath.Clean(path)
+}
+
+func validNodePackageName(name string) bool {
+	return fs.ValidPath(name) && nodeName.MatchString(name)
+}
+
+func applyInstalledNodeMetadata(pkg *core.PackageInfo, path string) {
+	content := metadataFile(path, "package.json")
+	var metadata nodePackageMetadata
+	if err := json.Unmarshal(content, &metadata); err != nil {
+		return
+	}
+	if !nodeMetadataMatches(metadata, pkg) {
+		return
+	}
+	pkg.Path = path
+	pkg.Description = metadata.Description
+	pkg.Homepage = metadata.Homepage
+}
+
+func nodeMetadataMatches(metadata nodePackageMetadata, pkg *core.PackageInfo) bool {
+	if metadata.Name == "" {
+		return false
+	}
+	if metadata.Version == "" {
+		return false
+	}
+	hasIdentity := metadata.Name == pkg.Name && metadata.Version == pkg.Version
+	return hasIdentity
 }
 
 func missingBunGlobalManifest(err error) bool {

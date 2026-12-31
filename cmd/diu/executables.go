@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/yowainwright/diu/internal/core"
 	"github.com/yowainwright/diu/internal/dx"
@@ -24,6 +27,7 @@ type executableTarget struct {
 	Package        string
 	KubectlPath    string
 	KubectlBuiltin string
+	isShadowed     bool
 }
 
 func currentShellHomeDir() (string, error) {
@@ -37,27 +41,29 @@ func currentShellHomeDir() (string, error) {
 	return filepath.Clean(activeHome), nil
 }
 
-func discoverExecutables(config *core.Config) []executableTarget {
+func discoverExecutableTargets(config *core.Config) ([]executableTarget, bool) {
 	targets := make(map[string]executableTarget)
-	addToolExecutableDirs(config, targets, core.ToolHomebrew, nil)
-	addToolExecutableDirs(config, targets, core.ToolNPM, npmGlobalBinDir)
-	addToolExecutableDirs(config, targets, core.ToolPNPM, pnpmGlobalBinDir)
-	addToolExecutableDirs(config, targets, core.ToolBun, bunGlobalBinDir)
-	addGoExecutableDirs(config, targets)
-	addToolExecutableDirs(config, targets, core.ToolPip, pythonUserBaseBinDir)
-	addToolExecutableDirs(config, targets, core.ToolUV, uvToolBinDir)
-	addCargoExecutables(config, targets)
-	addPipxExecutables(config, targets)
-	addRubyGemsExecutables(config, targets)
-	addKrewExecutables(config, targets)
-	return slices.SortedFunc(maps.Values(targets), compareExecutableTargets)
+	err := errors.Join(
+		addToolExecutableDirs(config, targets, core.ToolHomebrew, nil),
+		addToolExecutableDirs(config, targets, core.ToolNPM, npmGlobalBinDir),
+		addToolExecutableDirs(config, targets, core.ToolPNPM, pnpmGlobalBinDir),
+		addToolExecutableDirs(config, targets, core.ToolBun, bunGlobalBinDir),
+		addGoExecutableDirs(config, targets),
+		addToolExecutableDirs(config, targets, core.ToolPip, pythonUserBaseBinDir),
+		addToolExecutableDirs(config, targets, core.ToolUV, uvToolBinDir),
+		addCargoExecutables(config, targets),
+		addPipxExecutables(config, targets),
+		addRubyGemsExecutables(config, targets),
+		addKrewExecutables(config, targets),
+	)
+	return slices.SortedFunc(maps.Values(targets), compareExecutableTargets), err == nil
 }
 
-func addKrewExecutables(config *core.Config, targets map[string]executableTarget) {
+func addKrewExecutables(config *core.Config, targets map[string]executableTarget) error {
 	if !monitoringToolEnabled(config, core.ToolKrew) {
-		return
+		return nil
 	}
-	binaries, _ := monitors.KrewExecutables()
+	binaries, err := monitors.KrewExecutables()
 	for name, pkg := range binaries {
 		addOwnedExecutable(targets, name, pkg)
 		target := targets[name]
@@ -66,6 +72,7 @@ func addKrewExecutables(config *core.Config, targets map[string]executableTarget
 		}
 		targets[name] = krewDispatchTarget(target)
 	}
+	return err
 }
 
 func krewDispatchTarget(target executableTarget) executableTarget {
@@ -98,34 +105,37 @@ func readKubectlHelp(name string) ([]byte, error) {
 	return output.Bytes(), err
 }
 
-func addCargoExecutables(config *core.Config, targets map[string]executableTarget) {
+func addCargoExecutables(config *core.Config, targets map[string]executableTarget) error {
 	if !monitoringToolEnabled(config, core.ToolCargo) {
-		return
+		return nil
 	}
-	binaries, _ := monitors.CargoExecutables("")
+	binaries, err := monitors.CargoExecutables("")
 	for name, pkg := range binaries {
 		addOwnedExecutable(targets, name, pkg)
 	}
+	return err
 }
 
-func addPipxExecutables(config *core.Config, targets map[string]executableTarget) {
+func addPipxExecutables(config *core.Config, targets map[string]executableTarget) error {
 	if !monitoringToolEnabled(config, core.ToolPipx) {
-		return
+		return nil
 	}
-	binaries, _ := monitors.PipxExecutables()
+	binaries, err := monitors.PipxExecutables()
 	for name, pkg := range binaries {
 		addOwnedExecutable(targets, name, pkg)
 	}
+	return err
 }
 
-func addRubyGemsExecutables(config *core.Config, targets map[string]executableTarget) {
+func addRubyGemsExecutables(config *core.Config, targets map[string]executableTarget) error {
 	if !monitoringToolEnabled(config, core.ToolGem) {
-		return
+		return nil
 	}
-	binaries, _ := monitors.RubyGemsExecutables()
+	binaries, err := monitors.RubyGemsExecutables()
 	for name, pkg := range binaries {
 		addOwnedExecutable(targets, name, pkg)
 	}
+	return err
 }
 
 func addOwnedExecutable(targets map[string]executableTarget, name string, pkg *core.PackageInfo) {
@@ -148,7 +158,10 @@ func addOwnedExecutable(targets map[string]executableTarget, name string, pkg *c
 }
 
 func compareExecutableTargets(a, b executableTarget) int {
-	return strings.Compare(a.Name, b.Name)
+	if a.Name != b.Name {
+		return strings.Compare(a.Name, b.Name)
+	}
+	return strings.Compare(a.OriginalPath, b.OriginalPath)
 }
 
 func monitoringToolEnabled(config *core.Config, tool string) bool {
@@ -167,44 +180,58 @@ func executableDirs(primary string, extra []string) []string {
 	return append([]string{primary}, extra...)
 }
 
-func addToolExecutableDirs(config *core.Config, targets map[string]executableTarget, tool string, primaryDir func() string) {
+func addToolExecutableDirs(config *core.Config, targets map[string]executableTarget, tool string, primaryDir func() string) error {
 	if !monitoringToolEnabled(config, tool) {
-		return
+		return nil
 	}
-	watchPaths := config.Monitoring.Filesystem.WatchPaths
-	dirs := watchPaths[tool]
+	watch := config.Monitoring.Filesystem.WatchPaths
+	dirs := watch[tool]
+	var err error
 	if primaryDir != nil {
-		dirs = executableDirs(primaryDir(), dirs)
+		dir := primaryDir()
+		if dir == "" {
+			err = executableProbeFailure(tool)
+		}
+		dirs = executableDirs(dir, dirs)
 	}
 	for _, dir := range dirs {
-		addExecutableDir(targets, tool, dir)
+		err = errors.Join(err, addExecutableDir(targets, tool, dir))
 	}
+	return err
 }
 
-func addGoExecutableDirs(config *core.Config, targets map[string]executableTarget) {
-	if monitoringToolEnabled(config, core.ToolGo) {
-		addExecutableDir(targets, core.ToolGoBinary, goBinaryDir(config))
+func addGoExecutableDirs(config *core.Config, targets map[string]executableTarget) error {
+	if !monitoringToolEnabled(config, core.ToolGo) {
+		return nil
 	}
+	return addExecutableDir(targets, core.ToolGoBinary, goBinaryDir(config))
 }
 
-func addExecutableDir(targets map[string]executableTarget, tool, dir string) {
-	if dir == "" {
-		return
-	}
+func addExecutableDir(targets map[string]executableTarget, tool, dir string) error {
 	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
-		return
+		return err
 	}
 	for _, entry := range entries {
-		addExecutableEntry(targets, tool, dir, entry.Name())
+		name := entry.Name()
+		if entry.Type()&os.ModeSymlink != 0 {
+			_, statErr := os.Stat(filepath.Join(dir, name))
+			err = errors.Join(err, statErr)
+		}
+		addExecutableEntry(targets, tool, dir, name)
 	}
+	return err
 }
 
 func addExecutableEntry(targets map[string]executableTarget, tool, dir, name string) {
-	if shouldSkipExecutable(name) {
+	path := filepath.Join(dir, name)
+	shouldSkip := shouldSkipExecutable(name) && !isHomebrewManagerExecutable(tool, path, name)
+	if shouldSkip {
 		return
 	}
-	path := filepath.Join(dir, name)
 	if !usableExecutablePath(path) {
 		return
 	}
@@ -212,10 +239,32 @@ func addExecutableEntry(targets map[string]executableTarget, tool, dir, name str
 	if pkg == "" {
 		return
 	}
-	if preferExistingExecutable(targets[name], path) {
-		return
+	candidate := executableTarget{Name: name, OriginalPath: path, Tool: tool, Package: pkg}
+	recordExecutable(targets, candidate)
+}
+
+func isHomebrewManagerExecutable(tool, path, name string) bool {
+	isTrackableName := name != "diu" && !strings.HasPrefix(name, ".")
+	canResolve := tool == core.ToolHomebrew && isTrackableName
+	if !canResolve {
+		return false
 	}
-	targets[name] = executableTarget{Name: name, OriginalPath: path, Tool: tool, Package: pkg}
+	return pathSegmentAfter(resolvedExecutablePath(path), "/Cellar/") != ""
+}
+
+func recordExecutable(targets map[string]executableTarget, candidate executableTarget) {
+	existing := targets[candidate.Name]
+	if preferExistingExecutable(existing, candidate.OriginalPath) {
+		candidate, existing = existing, candidate
+	}
+	targets[candidate.Name] = candidate
+	hasExistingPath := existing.OriginalPath != ""
+	isDifferentPath := existing.OriginalPath != candidate.OriginalPath
+	distinct := hasExistingPath && isDifferentPath
+	if distinct {
+		existing.isShadowed = true
+		targets[existing.OriginalPath] = existing
+	}
 }
 
 func preferExistingExecutable(existing executableTarget, path string) bool {
@@ -541,4 +590,91 @@ func commandOutputError(stderr string, err error) error {
 		return err
 	}
 	return fmt.Errorf("%s: %w", message, err)
+}
+
+func runtimeOwner(target executableTarget, installed []*core.PackageInfo) string {
+	path := launcherInterpreter(target.OriginalPath)
+	if path == "" {
+		return ""
+	}
+	owner := ""
+	for _, pkg := range installed {
+		matches := pkg.Tool == core.ToolHomebrew && sameExecutable(path, pkg.Path)
+		if !matches {
+			continue
+		}
+		conflict := owner != "" && owner != pkg.Tool+"/"+pkg.Name
+		if conflict {
+			return ""
+		}
+		owner = pkg.Tool + "/" + pkg.Name
+	}
+	return owner
+}
+
+func launcherInterpreter(path string) string {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return ""
+	}
+	file, err := safefs.OpenFile(resolved, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = file.Close() }()
+	return readLauncherInterpreter(file)
+}
+
+func readLauncherInterpreter(file *os.File) string {
+	info, err := file.Stat()
+	isRegular := err == nil && info.Mode().IsRegular()
+	if !isRegular {
+		return ""
+	}
+	line, partial, err := bufio.NewReader(file).ReadLine()
+	invalid := partial || err != nil
+	if invalid {
+		return ""
+	}
+	return interpreterPath(string(line))
+}
+
+func interpreterPath(line string) string {
+	interpreter, ok := strings.CutPrefix(line, "#!")
+	if !ok {
+		return ""
+	}
+	fields := strings.Fields(interpreter)
+	if len(fields) == 0 {
+		return ""
+	}
+	switch fields[0] {
+	case "/usr/bin/env", "/bin/env":
+		return envInterpreterPath(fields[1:])
+	}
+	if !filepath.IsAbs(fields[0]) {
+		return ""
+	}
+	return fields[0]
+}
+
+func envInterpreterPath(args []string) string {
+	if len(args) != 1 {
+		return ""
+	}
+	switch args[0] {
+	case "node", "ruby":
+		path, _ := exec.LookPath(args[0])
+		return path
+	}
+	return ""
+}
+
+func executableProbeFailure(tool string) error {
+	_, err := exec.LookPath(tool)
+	optional := nodeManager(tool) && errors.Is(err, exec.ErrNotFound)
+	if optional {
+		return nil
+	}
+	return fmt.Errorf("cannot locate %s bin", tool)
 }

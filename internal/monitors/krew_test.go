@@ -2,6 +2,7 @@ package monitors
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -157,5 +158,26 @@ func krewPluginFixture(t *testing.T, root, name string) {
 	link := "kubectl-" + strings.ReplaceAll(name, "-", "_")
 	if err := os.Symlink(bin, filepath.Join(root, "bin", link)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestKrewSummary(t *testing.T) {
+	if _, err := exec.LookPath("ruby"); err != nil {
+		t.Skip("no Ruby")
+	}
+	root := krewInventoryFixture(t)
+	for name, version := range map[string]string{"ctx": "v1.2.3", "view-secret": "v1"} {
+		content := "metadata:\n  name: " + name + "\nspec:\n  version: " + version + "\n  shortDescription: Switch context\n"
+		if err := os.WriteFile(filepath.Join(root, "receipts", name+".yaml"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	packages, err := NewKrewMonitor().GetInstalledPackages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	incorrect := packages[0].Description != "Switch context" || packages[1].Description != ""
+	if incorrect {
+		t.Fatal("missing or stale summary")
 	}
 }

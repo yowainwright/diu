@@ -412,6 +412,10 @@ func (j *JSONStorage) updatePackageInternal(tool, name string, timestamp time.Ti
 	toolPackages := j.ensureToolPackages(tool)
 	pkg, exists := toolPackages[name]
 	pkg = packageUsageForUpdate(pkg, exists, tool, name, timestamp)
+	isExecutablePath := tool == core.ToolExecutable && filepath.IsAbs(name)
+	if isExecutablePath {
+		pkg.Path = name
+	}
 	pkg.UpdatedAt = time.Now().UnixNano()
 	toolPackages[name] = pkg
 	j.clearPackageTombstone(tool, name)
@@ -485,6 +489,9 @@ func (j *JSONStorage) applyScannedPackage(pkg *core.PackageInfo, startedAt time.
 }
 
 func preserveScanMetadata(scanned *core.PackageInfo, current core.PackageInfo, startedAt time.Time) {
+	if scanned.Path != current.Path {
+		return
+	}
 	newer := !startedAt.IsZero() && current.MetadataUpdatedAt >= startedAt.UnixNano()
 	preserveDescription := scanned.Description == "" || newer && current.Description != ""
 	if preserveDescription {
@@ -1711,6 +1718,11 @@ func executionToolMatches(record core.ExecutionRecord, tool string) bool {
 
 func executionPackageMatches(record core.ExecutionRecord, pkg string) bool {
 	if pkg == "" {
+		return true
+	}
+	isExecutableLaunch := record.Tool == core.ToolExecutable && record.Kind == core.ExecutionKindLaunchAttempt
+	matchesCommand := isExecutableLaunch && record.Command == pkg
+	if matchesCommand {
 		return true
 	}
 	return slices.Contains(record.PackagesAffected, pkg)

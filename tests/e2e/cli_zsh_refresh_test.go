@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/yowainwright/diu/internal/core"
 )
 
 func TestCLIZshListenerRefreshesOpenShellAndMatchesCommands(t *testing.T) {
@@ -89,8 +91,14 @@ func TestCLIZshListenerRefreshesOpenShellAndMatchesCommands(t *testing.T) {
 		t.Fatalf("record count = %d, want %d tracked launches and no argument matches: %#v", len(records), len(trackedCommands), records)
 	}
 	for _, record := range records {
+		if record.Tool == core.ToolExecutable {
+			assertCLIRecordedLaunchIdentity(t, record, core.ToolExecutable, "listener-tool")
+			continue
+		}
 		assertCLIZshRecordedLaunchAttempt(t, record)
 	}
+	assertCLIRecordedToolUse(t, f, core.ToolExecutable, "listener-tool", 2)
+	assertCLIRecordedToolUse(t, f, core.ToolHomebrew, "listener-tool", len(trackedCommands)-2)
 }
 
 func TestCLIZshScanDoesNotReviveUninstalledListener(t *testing.T) {

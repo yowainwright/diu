@@ -1,9 +1,15 @@
 package monitors
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/textproto"
 	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +24,8 @@ const (
 	poetryCommandName = "poetry"
 	pythonListFormat  = "--format=json"
 )
+
+var distributionName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
 
 var pythonPackageValueFlags = map[string]bool{
 	"-r":                true,
@@ -95,9 +103,18 @@ func applyPipSubcommand(record *core.ExecutionRecord, subcommand string, args []
 
 //nolint:legibility // Monitor interface requires this method name.
 func (m *PipMonitor) GetInstalledPackages() ([]*core.PackageInfo, error) {
+	packages, err := m.listInstalledPackages()
+	if err == nil {
+		enrichPip(m.commandName, packages)
+	}
+	return packages, err
+}
+
+func (m *PipMonitor) listInstalledPackages() ([]*core.PackageInfo, error) {
 	jsonOutput := true
 	output, err := runPipListCommandOutput(m.commandName, jsonOutput)
-	if err == nil && len(output) > 0 {
+	hasOutput := err == nil && len(output) > 0
+	if hasOutput {
 		if packages, parseErr := parsePythonPackageJSON(core.ToolPip, output); parseErr == nil {
 			return packages, nil
 		}
@@ -105,7 +122,8 @@ func (m *PipMonitor) GetInstalledPackages() ([]*core.PackageInfo, error) {
 
 	jsonOutput = false
 	output, err = runPipListCommandOutput(m.commandName, jsonOutput)
-	if err != nil && len(output) == 0 {
+	failed := err != nil && len(output) == 0
+	if failed {
 		return nil, fmt.Errorf("failed to list pip packages: %w", err)
 	}
 	return parsePythonPackageLines(core.ToolPip, string(output)), nil
@@ -157,11 +175,13 @@ func applyUVSubcommand(record *core.ExecutionRecord, subcommand string, args []s
 
 //nolint:legibility // Monitor interface requires this method name.
 func (m *UVMonitor) GetInstalledPackages() ([]*core.PackageInfo, error) {
-	output, err := exec.Command(uvCommandName, "tool", "list").Output()
+	output, err := managerOutput(nil, uvCommandName, "tool", "list")
 	if err != nil {
 		return nil, fmt.Errorf("failed to list uv tools: %w", err)
 	}
-	return parseUVToolList(string(output)), nil
+	packages := parseUVToolList(string(output))
+	enrichUVToolMetadata(packages)
+	return packages, nil
 }
 
 type PoetryMonitor struct {
@@ -243,19 +263,15 @@ func firstAvailableCommand(names ...string) (string, error) {
 }
 
 func runPipListCommandOutput(commandName string, isFormatted bool) ([]byte, error) {
-	var command *exec.Cmd
-	switch commandName {
-	case pip3CommandName:
-		command = exec.Command(pip3CommandName, "list")
-	case pipCommandName:
-		command = exec.Command(pipCommandName, "list")
-	default:
+	supported := commandName == pip3CommandName || commandName == pipCommandName
+	if !supported {
 		return nil, fmt.Errorf("unsupported pip command: %s", commandName)
 	}
+	args := []string{"list"}
 	if isFormatted {
-		command.Args = append(command.Args, pythonListFormat)
+		args = append(args, pythonListFormat)
 	}
-	return command.Output()
+	return managerOutput(nil, commandName, args...)
 }
 
 func parseUVPipCommand(record *core.ExecutionRecord, args []string) {
@@ -450,11 +466,6 @@ func skipsPythonPackageSpec(spec string) bool {
 	return skipSpec
 }
 
-type pythonPackageJSON struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-}
-
 func parsePythonPackageJSON(tool string, output []byte) ([]*core.PackageInfo, error) {
 	var raw []pythonPackageJSON
 	if err := json.Unmarshal(output, &raw); err != nil {
@@ -548,4 +559,201 @@ func skipUVToolLine(line string) bool {
 		return true
 	}
 	return strings.HasPrefix(line, "-")
+}
+
+func enrichUVToolMetadata(packages []*core.PackageInfo) {
+	if len(packages) == 0 {
+		return
+	}
+	output, err := managerOutput(nil, uvCommandName, "tool", "dir")
+	root := strings.TrimSpace(string(output))
+	unavailable := err != nil || !filepath.IsAbs(root)
+	if unavailable {
+		return
+	}
+	for _, pkg := range packages {
+		if !validPipxName(pkg.Name) {
+			continue
+		}
+		pkg.Path = installedPath(root, pkg.Name)
+		enrichPythonEnvironment(pkg, pkg.Path, pkg.Name)
+	}
+}
+
+func enrichPythonEnvironment(pkg *core.PackageInfo, environment, distribution string) {
+	if environment == "" {
+		return
+	}
+	for _, path := range pythonEnvironmentMetadataPaths(environment) {
+		header := readPythonMetadataHeader(environment, path)
+		if !pythonMetadataMatches(header, distribution, pkg.Version) {
+			continue
+		}
+		pkg.Description = pythonMetadataValue(header.Get("Summary"))
+		pkg.Homepage = pythonHomepage(header.Get("Home-Page"), header.Values("Project-URL"))
+		return
+	}
+}
+
+func pythonEnvironmentMetadataPaths(environment string) []string {
+	var paths []string
+	for _, library := range []string{"lib", "lib64"} {
+		pattern := filepath.Join(environment, library, "python*", "site-packages", "*.dist-info", "METADATA")
+		matches, _ := filepath.Glob(pattern)
+		paths = append(paths, matches...)
+	}
+	pattern := filepath.Join(environment, "Lib", "site-packages", "*.dist-info", "METADATA")
+	matches, _ := filepath.Glob(pattern)
+	return append(paths, matches...)
+}
+
+func readPythonMetadataHeader(root, path string) textproto.MIMEHeader {
+	name, err := filepath.Rel(root, path)
+	if err != nil {
+		return nil
+	}
+	content := metadataFile(root, name)
+	reader := bufio.NewReader(bytes.NewReader(content))
+	header, err := textproto.NewReader(reader).ReadMIMEHeader()
+	if err != nil {
+		return nil
+	}
+	return header
+}
+
+func pythonMetadataMatches(header textproto.MIMEHeader, name, version string) bool {
+	nameMatches := normalizedPythonPackageName(header.Get("Name")) == normalizedPythonPackageName(name)
+	versionMatches := header.Get("Version") == strings.TrimPrefix(version, "v")
+	return nameMatches && versionMatches
+}
+
+func enrichPip(command string, packages []*core.PackageInfo) {
+	output, err := managerOutput(nil, command, "inspect", "--disable-pip-version-check")
+	if err != nil {
+		return
+	}
+	var report pythonInspectReport
+	invalid := json.Unmarshal(output, &report) != nil || report.Version != "1"
+	if invalid {
+		return
+	}
+	byName, names := pipIndex(packages)
+	for _, item := range report.Installed {
+		applyInspection(byName, item)
+	}
+	for batch := range slices.Chunk(names, 100) {
+		pipRequirements(command, batch, byName)
+	}
+}
+
+func applyInspection(packages map[string]*core.PackageInfo, item pythonInspectItem) {
+	meta := item.Metadata
+	pkg := packages[normalizedPythonPackageName(meta.Name)]
+	mismatch := pkg == nil || pkg.Version != meta.Version
+	if mismatch {
+		return
+	}
+	pkg.Description = pythonMetadataValue(meta.Summary)
+	pkg.Homepage = pythonHomepage(meta.Homepage, meta.ProjectURLs)
+	if filepath.IsAbs(item.Path) {
+		pkg.Path = filepath.Clean(item.Path)
+	}
+}
+
+func pipRequirements(command string, names []string, packages map[string]*core.PackageInfo) {
+	args := append([]string{"show", "--disable-pip-version-check"}, names...)
+	output, err := managerOutput(nil, command, args...)
+	if err != nil {
+		return
+	}
+	for _, record := range strings.Split(string(output), "\n---\n") {
+		fields := pipFields(record)
+		pkg := packages[normalizedPythonPackageName(fields["Name"])]
+		mismatch := pkg == nil || pkg.Version != fields["Version"]
+		if mismatch {
+			continue
+		}
+		if requires, ok := fields["Requires"]; ok {
+			pkg.Dependencies = activeRequirements(requires, packages)
+		}
+	}
+}
+
+func activeRequirements(value string, packages map[string]*core.PackageInfo) []string {
+	names := []string{}
+	if value == "" {
+		return names
+	}
+	for _, name := range strings.Split(value, ",") {
+		canonical := normalizedPythonPackageName(strings.TrimSpace(name))
+		if !distributionName.MatchString(canonical) {
+			return nil
+		}
+		if pkg := packages[canonical]; pkg != nil {
+			canonical = pkg.Name
+		}
+		names = append(names, canonical)
+	}
+	return names
+}
+
+func pipIndex(packages []*core.PackageInfo) (map[string]*core.PackageInfo, []string) {
+	byName := make(map[string]*core.PackageInfo)
+	var names []string
+	for _, pkg := range packages {
+		if !distributionName.MatchString(pkg.Name) {
+			continue
+		}
+		name := normalizedPythonPackageName(pkg.Name)
+		names = append(names, name)
+		byName[name] = pkg
+	}
+	return byName, names
+}
+
+func pipFields(record string) map[string]string {
+	fields := make(map[string]string)
+	for line := range strings.Lines(record) {
+		key, value, ok := strings.Cut(line, ":")
+		if ok {
+			fields[key] = strings.TrimSpace(value)
+		}
+	}
+	return fields
+}
+
+func normalizedPythonPackageName(name string) string {
+	separators := regexp.MustCompile(`[-_.]+`)
+	return separators.ReplaceAllString(strings.ToLower(name), "-")
+}
+
+func pythonHomepage(legacy string, projectURLs []string) string {
+	for _, projectURL := range projectURLs {
+		label, address, found := strings.Cut(projectURL, ",")
+		isHomepage := found && normalizedPythonURLLabel(label) == "homepage"
+		if isHomepage {
+			return pythonMetadataValue(address)
+		}
+	}
+	return pythonMetadataValue(legacy)
+}
+
+func normalizedPythonURLLabel(label string) string {
+	return strings.Map(func(char rune) rune {
+		isPunctuation := strings.ContainsRune("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~", char)
+		isWhitespace := strings.ContainsRune(" \t\n\r\v\f", char)
+		shouldRemove := isPunctuation || isWhitespace
+		if shouldRemove {
+			return -1
+		}
+		return char
+	}, strings.ToLower(label))
+}
+
+func pythonMetadataValue(value string) string {
+	value = strings.TrimSpace(value)
+	if strings.EqualFold(value, "UNKNOWN") {
+		return ""
+	}
+	return value
 }

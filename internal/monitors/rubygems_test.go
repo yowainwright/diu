@@ -312,3 +312,59 @@ const rubyGemsFixtureJSON = `{"schema":1,"ruby":"/active/ruby","packages":[
     {"name":"bundle","path":"/gem-home/gems/bundler-2.5.0/exe/bundle"}
   ]}
 ]}`
+
+func TestRubyGemsSelectedRequirements(t *testing.T) {
+	root := rubyGemsSourceFixture(t)
+	writeGemConsumer(t, root)
+	snapshot, err := parseRubyGemsSnapshot(readRealRubyGemsInventory(t, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range snapshot.Packages {
+		if item.Name != "consumer" {
+			continue
+		}
+		pkg := rubyGemsPackageInfo(item)
+		mismatch := pkg.Description != "Uses the older CLI" || strings.Join(pkg.Dependencies, ",") != "diu-version-fixture"
+		if mismatch {
+			t.Fatalf("%#v", pkg)
+		}
+		return
+	}
+	t.Fatal("missing consumer")
+}
+
+func TestRubyGemsRemovalIncludesLibrary(t *testing.T) {
+	root := rubyGemsSourceFixture(t)
+	file := filepath.Join(root, "specifications", "library-1.gemspec")
+	spec := `Gem::Specification.new do |s|
+ s.name="library"
+ s.version="1"
+ s.summary="Library"
+ s.authors=["test"]
+ s.add_runtime_dependency "diu-version-fixture", "= 1.0.0"
+end`
+	if err := os.WriteFile(file, []byte(spec), 0600); err != nil {
+		t.Fatal(err)
+	}
+	data := readRealRubyGemsInventory(t, root)
+	if !strings.Contains(string(data), `"required_by":["library"]`) {
+		t.Fatal("missing non-CLI dependent")
+	}
+}
+
+func writeGemConsumer(t *testing.T, root string) {
+	file := filepath.Join(root, "specifications", "consumer-1.gemspec")
+	spec := `Gem::Specification.new do |s|
+ s.name="consumer"
+ s.version="1"
+ s.summary="Uses the older CLI"
+ s.authors=["test"]
+ s.executables=["consumer"]
+ s.add_runtime_dependency "diu-version-fixture", "= 1.0.0"
+end`
+	if err := os.WriteFile(file, []byte(spec), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+}

@@ -241,7 +241,7 @@ func addManageFlags(manageCmd *command) {
 	manageCmd.Flags().StringVarP(&manageTool, "tool", "t", "", "Filter by tool")
 	manageCmd.Flags().StringVarP(&manageSearch, "search", "s", "", "Search package names")
 	manageCmd.Flags().StringVar(&manageUninstall, "uninstall", "", "Uninstall package non-interactively")
-	manageCmd.Flags().BoolVarP(&shouldManageAssumeYes, "yes", "y", defaultBoolFlagValue, "Skip uninstall confirmation")
+	manageCmd.Flags().BoolVarP(&shouldManageAssumeYes, "yes", "y", defaultBoolFlagValue, "Skip confirmation only after a complete dependency check finds no users")
 	manageCmd.Flags().BoolVar(&shouldManageDryRun, "dry-run", defaultBoolFlagValue, "Print uninstall command without running it")
 }
 

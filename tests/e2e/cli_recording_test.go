@@ -73,7 +73,7 @@ func assertCLIKrewLaunches(t *testing.T, f *cliFixture) {
 	}
 	assertCLIRecordedToolUse(t, f, core.ToolKrew, "ctx", 2)
 	assertCLIRecordedToolUse(t, f, core.ToolKrew, "view-secret", 1)
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, "kubectl", 2)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.bin, "kubectl"), 2)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -120,7 +120,7 @@ func assertCLIRealKrewBuiltinSpelling(t *testing.T, f *cliFixture) {
 		t.Fatalf("records = %#v, want seven launches", records)
 	}
 	assertCLIRecordedToolUse(t, f, core.ToolKrew, "api_resources", 1)
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, "kubectl", 3)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.bin, "kubectl"), 3)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -135,7 +135,7 @@ func assertCLIGemLaunches(t *testing.T, f *cliFixture) {
 	}
 	assertCLIRecordedToolUse(t, f, core.ToolGem, "cli-tools", 2)
 	assertCLIRecordedToolUse(t, f, core.ToolGem, "other-cli", 1)
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, "unrelated", 1)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.home, "gem home", "bin", "unrelated"), 1)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -165,7 +165,7 @@ func assertCLIPipxLaunches(t *testing.T, f *cliFixture) {
 	assertCLIPipxRecordIdentities(t, records)
 	assertCLIRecordedToolUse(t, f, core.ToolPipx, "px-tools", 2)
 	assertCLIRecordedToolUse(t, f, core.ToolPipx, "px-tools@dev", 1)
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, "uv-owned", 1)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.home, "shared-bin", "uv-owned"), 1)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -202,7 +202,7 @@ func assertCLIPipxGenericLaunch(t *testing.T, f *cliFixture) {
 	waitCLIZshOutput(t, output, "DIU_PIPX_FALLBACK")
 	records := waitCLIRecords(t, f, 1)
 	assertCLIRecordedLaunchIdentity(t, records[0], core.ToolExecutable, "px-one")
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, "px-one", 1)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.home, "shared-bin", "px-one"), 1)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -246,7 +246,7 @@ func TestCLICargoScanFailurePreservesInventoryAndTracking(t *testing.T) {
 		t.Fatalf("records = %#v, want one generic launch", records)
 	}
 	assertCLIRecordedLaunchIdentity(t, records[0], core.ToolExecutable, "rg")
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, "rg", 1)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.home, "cargo-root", "bin", "rg"), 1)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -345,6 +345,31 @@ func TestCLIZshRecordsToolsMissingFromInventory(t *testing.T) {
 	finishCLIZsh(t, command, input, stderr)
 }
 
+func TestCLIZshRecordsPathOverrides(t *testing.T) {
+	f := unmappedCLIFixture(t)
+	alternate := filepath.Join(f.home, "alternate bin", "pnpm")
+	writeCLIFile(t, alternate, "#!/bin/sh\nprintf 'alternate pnpm\\n'\n", 0o700)
+	f.setup(t)
+	assertCLIZshPathOverrideUsage(t, f, alternate)
+}
+
+func assertCLIZshPathOverrideUsage(t *testing.T, f *cliFixture, alternate string) {
+	t.Helper()
+	command, input, output, stderr := startCLIZsh(t, f)
+	override := "PATH='" + filepath.Dir(alternate) + "'"
+	for index, prefix := range []string{override, "env -i -- " + override} {
+		writeZshInput(t, input, prefix+" pnpm --version\n")
+		waitCLIZshOutput(t, output, "alternate pnpm")
+		waitCLIRecords(t, f, index+1)
+	}
+	writeZshInput(t, input, "pnpm --version\n")
+	waitCLIZshOutput(t, output, "fixture 1.0")
+	waitCLIRecords(t, f, 3)
+	assertCLIRecordedExecutableUse(t, f, alternate, 2)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.bin, "pnpm"), 1)
+	finishCLIZsh(t, command, input, stderr)
+}
+
 func prepareCLIUnmappedTools(t *testing.T, f *cliFixture) string {
 	t.Helper()
 	writeCLIFile(t, filepath.Join(f.home, ".tool-versions"), "pnpm 12.5.1\n", 0o600)
@@ -407,7 +432,7 @@ func assertCLIUnmappedRecords(t *testing.T, f *cliFixture, records []core.Execut
 		if counts[name] != 1 {
 			t.Fatalf("%s launch count = %d, want 1", name, counts[name])
 		}
-		assertCLIRecordedToolUse(t, f, core.ToolExecutable, name, 1)
+		assertCLIRecordedExecutableUse(t, f, filepath.Join(f.bin, name), 1)
 	}
 }
 
@@ -426,7 +451,7 @@ func TestCLIZshRecordsExternalCommandBehindFunction(t *testing.T) {
 		t.Fatalf("expected three pnpm launches, got %#v", records)
 	}
 	assertCLIRecordedLaunches(t, records, core.ToolExecutable, "pnpm")
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, "pnpm", 3)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.bin, "pnpm"), 3)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -445,7 +470,7 @@ func TestCLIZshCountsSubmittedToolNameAsLaunchAttempt(t *testing.T) {
 		t.Fatalf("expected one submitted launch attempt, got %#v", records)
 	}
 	assertCLIRecordedLaunchIdentity(t, records[0], core.ToolExecutable, "pnpm")
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, "pnpm", 1)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.bin, "pnpm"), 1)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -479,7 +504,7 @@ func TestCLIZshPreservesUnmappedExecutableNames(t *testing.T) {
 		t.Fatalf("expected one quoted launch, got %#v", records)
 	}
 	assertCLIRecordedLaunchIdentity(t, records[0], core.ToolExecutable, name)
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, name, 1)
+	assertCLIRecordedExecutableUse(t, f, path, 1)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -495,7 +520,7 @@ func TestCLIZshRecordsHomeRelativeExecutable(t *testing.T) {
 		t.Fatalf("expected one home-relative launch, got %#v", records)
 	}
 	assertCLIRecordedLaunchIdentity(t, records[0], core.ToolExecutable, "unlisted-tool")
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, "unlisted-tool", 1)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.bin, "unlisted-tool"), 1)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -521,7 +546,7 @@ func TestCLIZshPreservesHomeRelativeQuoting(t *testing.T) {
 		t.Fatalf("expected one literal executable launch, got %#v", records)
 	}
 	assertCLIRecordedLaunchIdentity(t, records[0], core.ToolExecutable, name)
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, name, 1)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.bin, name), 1)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -568,7 +593,7 @@ func TestCLIZshRecordsRepeatedUnmappedCommandsWithoutDaemon(t *testing.T) {
 		t.Fatalf("expected two repeated launches, got %#v", records)
 	}
 	assertCLIRecordedLaunches(t, records, core.ToolExecutable, "pnpm")
-	assertCLIRecordedToolUse(t, f, core.ToolExecutable, "pnpm", 2)
+	assertCLIRecordedExecutableUse(t, f, filepath.Join(f.bin, "pnpm"), 2)
 	finishCLIZsh(t, command, input, stderr)
 }
 
@@ -687,6 +712,15 @@ func assertCLIRecordedPackageUse(t *testing.T, f *cliFixture) {
 func assertCLIZshRecordedPackageUse(t *testing.T, f *cliFixture) {
 	t.Helper()
 	assertCLIRecordedToolUse(t, f, core.ToolHomebrew, "listener-tool", 1)
+}
+
+func assertCLIRecordedExecutableUse(t *testing.T, f *cliFixture, path string, want int) {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCLIRecordedToolUse(t, f, core.ToolExecutable, resolved, want)
 }
 
 func assertCLIRecordedToolUse(t *testing.T, f *cliFixture, tool, name string, want int) {

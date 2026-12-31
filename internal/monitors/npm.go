@@ -259,7 +259,11 @@ func (m *NPMMonitor) extractDepth(args []string) int {
 
 //nolint:legibility // Monitor interface requires this method name.
 func (m *NPMMonitor) GetInstalledPackages() ([]*core.PackageInfo, error) {
-	return m.globalPackages()
+	packages, err := m.globalPackages()
+	if err != nil {
+		return nil, err
+	}
+	return nodePackagesWithMetadata(core.ToolNPM, packages, nil), nil
 }
 
 func (m *NPMMonitor) globalPackages() ([]*core.PackageInfo, error) {
@@ -278,8 +282,7 @@ func (m *NPMMonitor) globalPackages() ([]*core.PackageInfo, error) {
 }
 
 func npmGlobalListOutput() ([]byte, error) {
-	cmd := exec.Command(npmCommandName, npmListCommand, npmGlobalFlag, npmDepthZeroFlag, npmJSONFlag)
-	return cmd.Output()
+	return managerOutput(nil, npmCommandName, npmListCommand, npmGlobalFlag, npmDepthZeroFlag, npmJSONFlag)
 }
 
 type npmGlobalList struct {
@@ -288,6 +291,7 @@ type npmGlobalList struct {
 
 type npmGlobalDependency struct {
 	Version      string                 `json:"version"`
+	Path         string                 `json:"path"`
 	Resolved     string                 `json:"resolved"`
 	Dependencies map[string]interface{} `json:"dependencies"`
 }
@@ -302,13 +306,19 @@ func npmPackagesFromGlobalList(dependencies map[string]npmGlobalDependency) []*c
 	names := slices.Sorted(maps.Keys(dependencies))
 	return helpers.Map(names, func(name string) *core.PackageInfo {
 		info := dependencies[name]
-		dependencyNames := slices.Sorted(maps.Keys(info.Dependencies))
+		var dependencyNames []string
+		if info.Dependencies != nil {
+			dependencyNames = make([]string, 0, len(info.Dependencies))
+			dependencyNames = slices.AppendSeq(dependencyNames, maps.Keys(info.Dependencies))
+			slices.Sort(dependencyNames)
+		}
 		return &core.PackageInfo{
 			Name:         name,
 			Version:      info.Version,
 			Tool:         core.ToolNPM,
 			InstallDate:  time.Now(),
 			Dependencies: dependencyNames,
+			Path:         info.Path,
 		}
 	})
 }
@@ -324,8 +334,7 @@ func (m *NPMMonitor) globalPackagesSimple() ([]*core.PackageInfo, error) {
 }
 
 func npmGlobalSimpleOutput() ([]byte, error) {
-	cmd := exec.Command(npmCommandName, npmListCommand, npmGlobalFlag, npmDepthZeroFlag)
-	return cmd.Output()
+	return managerOutput(nil, npmCommandName, npmListCommand, npmGlobalFlag, npmDepthZeroFlag)
 }
 
 func parseNPMGlobalSimpleOutput(output []byte) []*core.PackageInfo {
