@@ -261,6 +261,7 @@ func enrichRecord(config *core.Config, record *core.ExecutionRecord) {
 		record.Timestamp = time.Now()
 	}
 	if record.Kind == core.ExecutionKindLaunchAttempt {
+		setLaunchDirectory(record)
 		return
 	}
 	monitor, err := monitors.NewMonitor(record.Tool)

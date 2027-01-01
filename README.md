@@ -191,6 +191,8 @@ Tool usage:
 
 Bare `diu` and `diu manage` open the same package browser in an interactive terminal.
 
+**All directories** is the default. Run `diu --cwd` or `diu -c` to see what diu recorded here and in subdirectories. Both flags work with `diu manage`. For zsh commands, diu saves the directory you were in when you entered the command.
+
 | Key | Behavior |
 | --- | --- |
 | ↑ / ↓ | Select a package |
@@ -202,7 +204,13 @@ Bare `diu` and `diu manage` open the same package browser in an interactive term
 
 While typing a filter, press Enter to open the first match or ↓ to focus it. Use ↑/↓ to select a different match. For example, type `/curl`, press ↓, then `u`. In the `[y/N]` dialog, press `y` to uninstall or `n`, Enter, or Esc to cancel. The same shortcut works in package details. `diu check` opens the browser in read-only mode.
 
+A global package with `0` recorded uses is still installed. Press `y` on **Uninstall global jiti (bun)?** to remove Bun’s copy, then run `type -a jiti` to see any other copies on your PATH.
+
 The list fits the terminal height and width. Resizing keeps the selected package in view. In iTerm2, ⌘-click `↗` beside a description to open the project’s website.
+
+`recorded` counts the uses diu picked up for that copy. `No record` means diu has no last-seen date. `Global` marks a verified global npm, pnpm, or Bun install. `—` means the scope is unknown. An npm script can run its own copy outside the zsh hook.
+
+Press Enter to see the wrapped description and install path.
 
 The browser requires terminal input and stderr, with `CI` unset and `TERM` other than `dumb`.
 Outside an interactive terminal, bare `diu` prints usage; explicit `diu manage` retains its table output.

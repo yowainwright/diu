@@ -36,6 +36,7 @@ type launchAttemptRecordJSON struct {
 	Tool             string                 `json:"tool"`
 	Command          string                 `json:"command"`
 	Timestamp        time.Time              `json:"timestamp"`
+	WorkingDir       string                 `json:"working_dir,omitempty"`
 	PackagesAffected []string               `json:"packages_affected,omitempty"`
 	Metadata         map[string]interface{} `json:"metadata,omitempty"`
 }
@@ -54,6 +55,7 @@ func marshalLaunchAttemptRecord(record ExecutionRecord) ([]byte, error) {
 		Tool:             record.Tool,
 		Command:          record.Command,
 		Timestamp:        record.Timestamp,
+		WorkingDir:       record.WorkingDir,
 		PackagesAffected: record.PackagesAffected,
 		Metadata:         record.Metadata,
 	})

@@ -410,7 +410,7 @@ func TestPackageBrowserQuitsCleanly(t *testing.T) {
 	withStdin(t, "q", func() {
 		output = captureStderr(t, func() {
 			canUninstall := false
-			runErr = runPackageBrowser(canUninstall)
+			runErr = runPackageBrowser(canUninstall, "")
 		})
 	})
 	if runErr != nil {
@@ -517,13 +517,26 @@ func TestPackageBrowserShowsResizeHintForShortDetails(t *testing.T) {
 	assertOutputContains(t, output, "Esc back")
 }
 
+func TestPackageBrowserWrapsDescriptionInDetails(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	pkg := browserDisplayPackage()
+	pkg.Description = "Loads TypeScript scripts at runtime.\nWorks with local configuration."
+	terminal := &browserTerminal{rows: 24, columns: 40}
+	browser := packageBrowser{detail: pkg, terminal: terminal}
+	output := captureStderr(t, func() { browser.printScreen(nil) })
+	assertOutputContains(t, output, "Description: Loads TypeScript scripts at\n")
+	assertOutputContains(t, output, "             runtime.\n")
+	assertOutputContains(t, output, "             Works with local\n")
+	assertOutputContains(t, output, "             configuration.\n")
+}
+
 func TestBrowserShowsPackageFirstMetadata(t *testing.T) {
 	t.Setenv("DIU_COLOR", "never")
 	pkg := browserDisplayPackage()
 	browser := packageBrowser{canUninstall: true}
 	output := captureStderr(t, func() { browser.printScreen([]*core.PackageInfo{pkg}) })
 	previous := -1
-	for _, header := range []string{"package", "uses", "last used", "required by", "description"} {
+	for _, header := range []string{"package", "scope", "recorded", "last seen", "required by", "description"} {
 		index := strings.Index(output, header)
 		if index <= previous {
 			t.Fatalf("column %q out of order: %q", header, output)
@@ -572,11 +585,11 @@ func TestPackageRowsColorUsageByCount(t *testing.T) {
 
 func packageUsageColorCases() map[int]string {
 	return map[int]string{
-		0:      "\x1b[2m   0\x1b[0m",
-		1:      "\x1b[33m   1\x1b[0m",
-		99:     "\x1b[33m  99\x1b[0m",
-		100:    "\x1b[32m 100\x1b[0m",
-		115094: "\x1b[32m115094\x1b[0m",
+		0:      "\x1b[2m       0\x1b[0m",
+		1:      "\x1b[33m       1\x1b[0m",
+		99:     "\x1b[33m      99\x1b[0m",
+		100:    "\x1b[32m     100\x1b[0m",
+		115094: "\x1b[32m  115094\x1b[0m",
 	}
 }
 
@@ -626,6 +639,22 @@ func TestBrowserDescriptionUsesAvailableColumns(t *testing.T) {
 	}
 }
 
+func TestBrowserReservesDescriptionWidthOnWideTerminals(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	pkg := browserDisplayPackage()
+	pkg.Name = strings.Repeat("long-package-", 4)
+	pkg.Description = "Runtime TypeScript loader with ESM support and module resolution"
+	key := pkg.Tool + "/" + pkg.Name
+	users := []string{"one-long-dependent-package", "another-long-dependent-package"}
+	dependents := map[string][]string{key: users}
+	terminal := &browserTerminal{rows: 24, columns: 120}
+	browser := packageBrowser{terminal: terminal, dependents: dependents}
+	packages := []*core.PackageInfo{pkg}
+	output := captureStderr(t, func() { browser.printList(cliOutput(), packages, terminal.columns) })
+	row := assertBrowserTableMargins(t, output, terminal.columns)
+	assertOutputContains(t, row, "Runtime TypeScript loader with ESM")
+}
+
 func assertBrowserTableMargins(t *testing.T, output string, columns int) string {
 	t.Helper()
 	lines := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
@@ -657,6 +686,50 @@ func TestManagePackagesShowsDependentsOutsideSearch(t *testing.T) {
 	}
 }
 
+func TestPackageDirectoryFlagsFocusRecordedUses(t *testing.T) {
+	config := setupTestHomeConfig(t)
+	directory := t.TempDir()
+	t.Chdir(directory)
+	current, err := packageDirectoryForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addDirectoryUsageFixture(t, config, current)
+	for _, args := range [][]string{{"--cwd"}, {"-c"}, {"manage", "--cwd"}} {
+		output := captureStdout(t, func() {
+			if err := newRootCommand().Execute(args); err != nil {
+				t.Fatal(err)
+			}
+		})
+		assertOutputContains(t, output, "in-project")
+		assertOutputOmits(t, output, "outside-project")
+	}
+}
+
+func packageDirectoryForTest() (string, error) {
+	directory, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(directory)
+}
+
+func addDirectoryUsageFixture(t *testing.T, config *core.Config, directory string) {
+	t.Helper()
+	store := openTestStore(t, config)
+	defer closeTestStore(t, store)
+	child := filepath.Join(directory, "scripts")
+	for name, location := range map[string]string{"in-project": child, "outside-project": directory + "-other"} {
+		record := &core.ExecutionRecord{
+			Kind: core.ExecutionKindLaunchAttempt, Tool: core.ToolExecutable, Command: name,
+			WorkingDir: location, PackagesAffected: []string{name},
+		}
+		if err := store.AddExecution(record); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestPackageBrowserNavigatesSearchesAndShowsDetails(t *testing.T) {
 	t.Setenv("DIU_COLOR", "never")
 	addBrowserNavigationPackages(t)
@@ -671,12 +744,61 @@ func TestPackageBrowserNavigatesSearchesAndShowsDetails(t *testing.T) {
 	}
 }
 
+func TestPackageDetailsIdentifyGlobalNodeInstall(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	out := cliOutput()
+	global := &core.PackageInfo{
+		Name: "jiti", Tool: core.ToolBun, Version: "2.6.1",
+		Path: "/home/user/.bun/install/global/node_modules/jiti",
+	}
+	globalLines := packageDetailLines(out, global, nil)
+	assertOutputContains(t, strings.Join(globalLines, "\n"), "Install scope: Global")
+	local := &core.PackageInfo{
+		Name: "jiti", Tool: core.ToolExecutable,
+		Path: "/work/project/node_modules/jiti/lib/jiti-cli.mjs",
+	}
+	localLines := packageDetailLines(out, local, nil)
+	assertOutputOmits(t, strings.Join(localLines, "\n"), "Install scope: Global")
+}
+
+func TestPackageRowsDistinguishGlobalAndUnknownScope(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	packages := []*core.PackageInfo{
+		{Name: "jiti", Tool: core.ToolBun, Version: "2.6.1", Path: "/bun/global/node_modules/jiti"},
+		{Name: "jiti", Tool: core.ToolExecutable, Path: "/project/node_modules/.bin/jiti"},
+	}
+	rows := packageRows(packages, 0, nil, io.Discard)
+	assertOutputContains(t, rows[0], "Global")
+	assertOutputContains(t, rows[1], "jiti project")
+	assertOutputOmits(t, rows[1], "Global")
+	values := packageRowValues(packages[1], 2, nil)
+	if values[packageDescriptionColumn] != "—" {
+		t.Fatalf("executable description = %q, want —", values[packageDescriptionColumn])
+	}
+}
+
+func TestPackageTablesDistinguishExecutableCopies(t *testing.T) {
+	t.Setenv("DIU_COLOR", "never")
+	packages := []*core.PackageInfo{
+		{Name: "/usr/local/bin/go", Tool: core.ToolExecutable, Path: "/usr/local/bin/go"},
+		{Name: "/opt/homebrew/bin/go", Tool: core.ToolExecutable, Path: "/opt/homebrew/bin/go"},
+	}
+	browser := packageBrowser{}
+	interactive := captureStderr(t, func() { browser.printScreen(packages) })
+	plain := strings.Join(packageRows(packages, 0, nil, io.Discard), "\n")
+	for _, output := range []string{interactive, plain} {
+		assertOutputContains(t, output, "go /usr/local")
+		assertOutputContains(t, output, "go /opt/homebrew")
+	}
+}
+
 func TestPackageBrowserUninstallsConfirmedPackage(t *testing.T) {
 	t.Setenv("DIU_COLOR", "never")
 	config, _ := nodeRemovalFixture(t, "curl")
 	canUninstall := true
 	output := runPackageBrowserForTest(t, "/curl\x1b[Buyq", canUninstall)
-	assertOutputContains(t, output, "Couldn’t check what needs curl. Remove it anyway?")
+	assertOutputContains(t, output, "Uninstall global curl (npm)?")
+	assertOutputContains(t, output, "Couldn’t check what needs curl.")
 	assertOutputContains(t, output, "[y/N]")
 	if !strings.Contains(output, "[ok] curl uninstalled") {
 		t.Fatalf("browser output = %q", output)
@@ -684,6 +806,81 @@ func TestPackageBrowserUninstallsConfirmedPackage(t *testing.T) {
 	assertFileContents(t, os.Getenv("REMOVALS"), "uninstall -g curl\n")
 	assertNoNPMPackagesTracked(t, config)
 	assertOutputOmits(t, output, "Package number")
+}
+
+func TestPackageBrowserRemovesBunLauncher(t *testing.T) {
+	_, launcher, script := bunLauncherFixture(t)
+	output := runPackageBrowserForTest(t, "unq", allowRemoval)
+	assertOutputContains(t, output, "Remove logsdx from PATH?")
+	assertOutputContains(t, output, "[y/N]")
+	assertOutputContains(t, output, "uninstall cancelled")
+	assertFileContents(t, launcher, "fixture\n")
+
+	output = runPackageBrowserForTest(t, "uyq", allowRemoval)
+	assertOutputContains(t, output, "logsdx removed from PATH")
+	assertFileMissing(t, launcher)
+	assertFileContents(t, script, "fixture\n")
+	registration := filepath.Join(os.Getenv("BUN_INSTALL_GLOBAL_DIR"), "node_modules", "logsdx", "cli.js")
+	assertFileContents(t, registration, "fixture\n")
+}
+
+func TestPackageBrowserRefusesReplacedBunLauncher(t *testing.T) {
+	pkg, launcher, script := bunLauncherFixture(t)
+	browser := packageBrowser{canUninstall: true}
+	err := browser.openUninstall(pkg)
+	isOpen := err == nil && browser.pendingUninstall != nil
+	if !isOpen {
+		t.Fatalf("opening dialog: %v, %s", err, browser.notice)
+	}
+	if err := os.Rename(launcher, launcher+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(script, launcher); err != nil {
+		t.Fatal(err)
+	}
+	acceptRemoval(t, &browser)
+	assertOutputContains(t, browser.notice, "installation changed")
+	assertFileContents(t, launcher, "fixture\n")
+}
+
+func bunLauncherFixture(t *testing.T) (*core.PackageInfo, string, string) {
+	t.Helper()
+	config := setupTestHomeConfig(t)
+	bin := t.TempDir()
+	globalDir := t.TempDir()
+	t.Setenv("BUN_INSTALL_BIN", bin)
+	t.Setenv("BUN_INSTALL_GLOBAL_DIR", globalDir)
+	script := filepath.Join(t.TempDir(), "cli.js")
+	if err := os.WriteFile(script, []byte("fixture\n"), core.OwnerExecutableMode); err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(bin, "logsdx")
+	linkBunLauncher(t, launcher, globalDir, script)
+	pkg := &core.PackageInfo{Tool: core.ToolBun, Name: "logsdx"}
+	store := openTestStore(t, config)
+	updateTestPackage(t, store, pkg)
+	closeTestStore(t, store)
+	return pkg, launcher, script
+}
+
+func linkBunLauncher(t *testing.T, launcher, globalDir, script string) {
+	t.Helper()
+	modules := filepath.Join(globalDir, "node_modules")
+	if err := os.Mkdir(modules, core.OwnerDirectoryMode); err != nil {
+		t.Fatal(err)
+	}
+	registration := filepath.Join(modules, "logsdx")
+	if err := os.Symlink(filepath.Dir(script), registration); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(registration, filepath.Base(script))
+	relative, err := filepath.Rel(filepath.Dir(launcher), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(relative, launcher); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func assertNoNPMPackagesTracked(t *testing.T, config *core.Config) {
@@ -808,7 +1005,7 @@ func runPackageBrowserForTest(t *testing.T, input string, canUninstall bool) str
 	var output string
 	withStdin(t, input, func() {
 		output = captureStderr(t, func() {
-			runErr = runPackageBrowser(canUninstall)
+			runErr = runPackageBrowser(canUninstall, "")
 		})
 	})
 	if runErr != nil {
@@ -1464,6 +1661,8 @@ func assertPackageDetailOutput(t *testing.T) {
 	if !hasDetail {
 		t.Fatalf("Unexpected package detail output:\n%s", detailOutput)
 	}
+	assertOutputContains(t, detailOutput, "Recorded uses: 0")
+	assertOutputContains(t, detailOutput, "Last seen: No record")
 }
 
 func TestPackageRowsPreserveFourDigitSelections(t *testing.T) {

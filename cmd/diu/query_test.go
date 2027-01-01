@@ -121,12 +121,8 @@ func TestLaunchAttemptQueryOmitsUnknownOutcome(t *testing.T) {
 func assertLaunchAttemptTableOmitsOutcome(t *testing.T, record *core.ExecutionRecord) {
 	t.Helper()
 	output := captureStdout(t, func() { printExecutionsTable([]*core.ExecutionRecord{record}) })
-	hasExitCode := strings.Contains(output, "Exit code:")
-	hasLocation := strings.Contains(output, "Location:")
-	includesUnknownDetails := hasExitCode || hasLocation
-	if includesUnknownDetails {
-		t.Fatalf("launch attempt output included an execution outcome or location: %q", output)
-	}
+	assertOutputOmits(t, output, "Exit code:")
+	assertOutputContains(t, output, "Location: /repo")
 }
 
 func assertLaunchAttemptCSVOmitsOutcome(t *testing.T, record *core.ExecutionRecord) {
@@ -134,10 +130,12 @@ func assertLaunchAttemptCSVOmitsOutcome(t *testing.T, record *core.ExecutionReco
 	row := executionCSVRow(record)
 	durationIsEmpty := row[3] == ""
 	exitCodeIsEmpty := row[4] == ""
-	locationIsEmpty := row[5] == ""
-	fieldsAreEmpty := durationIsEmpty && exitCodeIsEmpty && locationIsEmpty
+	fieldsAreEmpty := durationIsEmpty && exitCodeIsEmpty
 	if !fieldsAreEmpty {
-		t.Fatalf("launch attempt CSV outcome fields = %v, want empty", row[3:])
+		t.Fatalf("launch attempt CSV outcome fields = %v, want empty", row[3:5])
+	}
+	if row[5] != record.WorkingDir {
+		t.Fatalf("launch attempt CSV directory = %q, want %q", row[5], record.WorkingDir)
 	}
 }
 
