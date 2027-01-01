@@ -234,6 +234,19 @@ func (j *JSONStorage) GetExecutions(opts QueryOptions) ([]*core.ExecutionRecord,
 	return collector.results(), nil
 }
 
+func (j *JSONStorage) PackagesUsedIn(directory string) (map[string]map[string]core.PackageInfo, error) {
+	usage := make(map[string]map[string]core.PackageInfo)
+	for record, err := range j.Executions() {
+		if err != nil {
+			return nil, err
+		}
+		if executionInDirectory(record, directory) {
+			j.addScopedPackageUsage(usage, record)
+		}
+	}
+	return usage, nil
+}
+
 func (j *JSONStorage) GetPackage(tool, name string) (*core.PackageInfo, error) {
 	var found *core.PackageInfo
 	visit := findPackageVisitor(tool, name, &found)

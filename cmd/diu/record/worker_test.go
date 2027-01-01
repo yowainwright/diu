@@ -2,6 +2,7 @@ package record
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -57,6 +58,26 @@ func TestReadRecorderPayloadRejectsOversizeInput(t *testing.T) {
 	payload := bytes.Repeat([]byte("x"), core.MaxRecorderPayloadBytes+1)
 	if _, err := readRecorderPayload(bytes.NewReader(payload)); err == nil {
 		t.Fatal("oversized worker payload was accepted")
+	}
+}
+
+func TestRecorderPayloadStoresLaunchDirectory(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	payload := []byte(`{"kind":"launch_attempt","tool":"executable","command":"jiti","padding":"example"}`)
+	updated := payloadWithDirectory(payload)
+	var record core.ExecutionRecord
+	if err := json.Unmarshal(updated, &record); err != nil {
+		t.Fatal(err)
+	}
+	if record.WorkingDir != dir {
+		t.Fatalf("working directory = %q, want %q", record.WorkingDir, dir)
+	}
+	if !bytes.Contains(updated, []byte(`"padding":"example"`)) {
+		t.Fatalf("recorder dropped a payload field: %s", updated)
 	}
 }
 

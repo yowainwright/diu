@@ -17,11 +17,10 @@ func TestPackageInfoRoundTripsProjectMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var fields map[string]any
-	if err := json.Unmarshal(encoded, &fields); err != nil {
-		t.Fatal(err)
-	}
-	metadataLost := fields["description"] != "JSON processor" || fields["homepage"] != "https://jqlang.org/"
+	fields := unmarshalRawRecord(t, encoded)
+	descriptionLost := fields["description"] != "JSON processor"
+	homepageLost := fields["homepage"] != "https://jqlang.org/"
+	metadataLost := descriptionLost || homepageLost
 	if metadataLost {
 		t.Fatalf("project metadata lost: %s", encoded)
 	}
@@ -149,7 +148,7 @@ func launchAttemptExecutionRecord() ExecutionRecord {
 
 func assertLaunchAttemptJSONFields(t *testing.T, raw map[string]interface{}) {
 	t.Helper()
-	for _, field := range []string{"args", "duration_ms", "exit_code", "working_dir", "user", "environment"} {
+	for _, field := range []string{"args", "duration_ms", "exit_code", "user", "environment"} {
 		if _, exists := raw[field]; exists {
 			t.Errorf("launch attempt JSON includes %q", field)
 		}
@@ -166,7 +165,8 @@ func assertLaunchAttemptRoundTrip(t *testing.T, decoded, record ExecutionRecord)
 	t.Helper()
 	want := ExecutionRecord{
 		Kind: record.Kind, Tool: record.Tool, Command: record.Command,
-		Timestamp: record.Timestamp, PackagesAffected: record.PackagesAffected, Metadata: record.Metadata,
+		Timestamp: record.Timestamp, WorkingDir: record.WorkingDir,
+		PackagesAffected: record.PackagesAffected, Metadata: record.Metadata,
 	}
 	if !reflect.DeepEqual(decoded, want) {
 		t.Fatalf("decoded launch attempt = %#v, want %#v", decoded, want)

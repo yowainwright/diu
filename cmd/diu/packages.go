@@ -27,14 +27,21 @@ import (
 )
 
 type packageListOptions struct {
-	Tool   string
-	Search string
-	Unused string
-	Limit  int
-	Format string
+	Directory string
+	Tool      string
+	Search    string
+	Unused    string
+	Limit     int
+	Format    string
 }
 
 type removalConfirmation struct{ warning string }
+
+type bunLauncher struct {
+	path   string
+	target string
+	info   os.FileInfo
+}
 
 func listPackages(cmd *command, _ []string) error {
 	if err := validateReportFormat(cmd); err != nil {
@@ -164,7 +171,7 @@ func checkPackages(cmd *command, args []string) error {
 	opts := checkPackageOptions(cmd, args)
 	if shouldUseInteractive(cmd, args) {
 		canUninstall := false
-		return runPackageBrowser(canUninstall)
+		return runPackageBrowser(canUninstall, "")
 	}
 
 	packages, dependents, err := loadFilteredPackages(opts)
@@ -193,27 +200,46 @@ func checkPackageOptions(cmd *command, args []string) packageListOptions {
 func managePackages(cmd *command, args []string) error {
 	opts := managePackageOptions(cmd, args)
 	if opts.uninstallName != "" {
+		if flagBool(cmd, "cwd") {
+			return fmt.Errorf("--cwd applies to the usage view")
+		}
 		return uninstallByName(opts.uninstallName, opts.tool, opts.shouldAssumeYes, opts.shouldDryRun)
+	}
+	directory, err := packageDirectory(cmd)
+	if err != nil {
+		return err
 	}
 
 	if shouldUseInteractive(cmd, args) {
 		canUninstall := true
-		return runPackageBrowser(canUninstall)
+		return runPackageBrowser(canUninstall, directory)
 	}
-	return printManagedPackageList(opts)
+	return printManagedPackageList(opts, directory)
 }
 
-func printManagedPackageList(opts managePackageOpts) error {
+func printManagedPackageList(opts managePackageOpts, directory string) error {
 	packages, dependents, err := loadFilteredPackages(packageListOptions{
-		Tool:   opts.tool,
-		Search: opts.search,
-		Limit:  defaultListLimit,
-		Format: formatTable,
+		Directory: directory,
+		Tool:      opts.tool,
+		Search:    opts.search,
+		Limit:     defaultListLimit,
+		Format:    formatTable,
 	})
 	if err != nil {
 		return err
 	}
 	return printPackageList(packages, formatTable, dependents)
+}
+
+func packageDirectory(cmd *command) (string, error) {
+	if !flagBool(cmd, "cwd") {
+		return "", nil
+	}
+	directory, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("find current directory: %w", err)
+	}
+	return filepath.EvalSymlinks(directory)
 }
 
 type managePackageOpts struct {
@@ -262,7 +288,9 @@ func shouldUseInteractive(cmd *command, args []string) bool {
 	}
 	used := false
 	cmd.Flags().Visit(func(flag *flag) {
-		used = true
+		if flag.Name != "cwd" {
+			used = true
+		}
 	})
 	return !used
 }
@@ -274,17 +302,47 @@ func loadFilteredPackages(opts packageListOptions) ([]*core.PackageInfo, map[str
 	}
 	defer closeStore(store)
 
-	packages, err := packageListForTool(store, "")
+	packages, dependents, err := packageView(store, opts.Directory)
 	if err != nil {
 		return nil, nil, err
 	}
-	dependents := packageDependents(packages)
 	filtered, err := filterPackages(packages, opts)
 	if err != nil {
 		return nil, nil, err
 	}
 	sortPackages(filtered)
 	return applyPackageLimit(filtered, opts.Limit), dependents, nil
+}
+
+func packageView(store *storage.JSONStorage, directory string) ([]*core.PackageInfo, map[string][]string, error) {
+	packages, err := packageListForTool(store, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	dependents := packageDependents(packages)
+	if directory == "" {
+		return packages, dependents, nil
+	}
+	scoped, err := packagesForDirectory(store, packages, directory)
+	return scoped, dependents, err
+}
+
+func packagesForDirectory(store *storage.JSONStorage, packages []*core.PackageInfo, directory string) ([]*core.PackageInfo, error) {
+	usage, err := store.PackagesUsedIn(directory)
+	if err != nil {
+		return nil, err
+	}
+	var scoped []*core.PackageInfo
+	for _, pkg := range packages {
+		used, found := usage[pkg.Tool][pkg.Name]
+		if !found {
+			continue
+		}
+		pkg.UsageCount = used.UsageCount
+		pkg.LastUsed = used.LastUsed
+		scoped = append(scoped, pkg)
+	}
+	return scoped, nil
 }
 
 func applyPackageLimit(packages []*core.PackageInfo, limit int) []*core.PackageInfo {
@@ -467,8 +525,9 @@ func printPackageTable(out *dx.Out, packages []*core.PackageInfo, dependents map
 	return nil
 }
 
-func runPackageBrowser(canUninstall bool) error {
-	packages, dependents, err := loadFilteredPackages(packageListOptions{})
+func runPackageBrowser(canUninstall bool, directory string) error {
+	options := packageListOptions{Directory: directory}
+	packages, dependents, err := loadFilteredPackages(options)
 	if err != nil {
 		return err
 	}
@@ -479,6 +538,7 @@ func runPackageBrowser(canUninstall bool) error {
 		dependents:   dependents,
 		reader:       reader,
 		canUninstall: canUninstall,
+		directory:    directory,
 	}
 	return browser.run()
 }
@@ -487,6 +547,7 @@ const browserFooterRows = 2
 
 type packageBrowser struct {
 	packages          []*core.PackageInfo
+	directory         string
 	dependents        map[string][]string
 	reader            *bufio.Reader
 	terminal          *browserTerminal
@@ -497,6 +558,7 @@ type packageBrowser struct {
 	selection         int
 	detail            *core.PackageInfo
 	pendingUninstall  *core.PackageInfo
+	pendingLauncher   *bunLauncher
 	removalPrompt     string
 	notice            string
 	canUninstall      bool
@@ -601,6 +663,9 @@ func (b *packageBrowser) pageSize() int {
 	rows, _ := b.terminal.dimensions()
 	const headingRows = 3
 	available := rows - headingRows - browserFooterRows
+	if b.directory != "" {
+		available--
+	}
 	hasSearchLine := b.isSearching || b.search != ""
 	if hasSearchLine {
 		available--
@@ -718,7 +783,7 @@ func (b *packageBrowser) openUninstall(pkg *core.PackageInfo) error {
 		b.notice = fmt.Sprintf("uninstall is not supported for %s packages", pkg.Tool)
 		return nil
 	}
-	warning, err := removalWarning(pkg)
+	warning, err := b.prepareRemoval(pkg)
 	if err != nil {
 		b.notice = err.Error()
 		return nil
@@ -726,6 +791,14 @@ func (b *packageBrowser) openUninstall(pkg *core.PackageInfo) error {
 	b.removalPrompt = warning
 	b.pendingUninstall = pkg
 	return b.terminal.discardInput()
+}
+
+func (b *packageBrowser) prepareRemoval(pkg *core.PackageInfo) (string, error) {
+	b.pendingLauncher = linkedBunLauncher(pkg)
+	if b.pendingLauncher != nil {
+		return fmt.Sprintf("Remove %s from PATH?", packageText(pkg.Name)), nil
+	}
+	return removalWarning(pkg)
 }
 
 func (b *packageBrowser) handleConfirmation(key string) error {
@@ -740,12 +813,18 @@ func (b *packageBrowser) handleConfirmation(key string) error {
 		return b.uninstallConfirmed(pkg)
 	case "enter", "escape", "n", "N", actionQuit:
 		b.pendingUninstall = nil
+		b.pendingLauncher = nil
 		b.notice = "uninstall cancelled"
 	}
 	return nil
 }
 
 func (b *packageBrowser) uninstallConfirmed(pkg *core.PackageInfo) error {
+	if b.pendingLauncher != nil {
+		launcher := b.pendingLauncher
+		b.pendingLauncher = nil
+		return b.removeBunLauncher(pkg, launcher)
+	}
 	if err := b.close(); err != nil {
 		return err
 	}
@@ -756,6 +835,14 @@ func (b *packageBrowser) uninstallConfirmed(pkg *core.PackageInfo) error {
 	return b.showRemovalResult(pkg, err)
 }
 
+func (b *packageBrowser) removeBunLauncher(pkg *core.PackageInfo, launcher *bunLauncher) error {
+	err := removeLinkedBunLauncher(pkg, launcher)
+	if err == nil {
+		err = removeUninstalledPackageState(pkg)
+	}
+	return b.finishRemoval(fmt.Sprintf("%s removed from PATH", pkg.Name), err)
+}
+
 func (b *packageBrowser) showRemovalResult(pkg *core.PackageInfo, err error) error {
 	var changed *removalConfirmation
 	if errors.As(err, &changed) {
@@ -763,12 +850,122 @@ func (b *packageBrowser) showRemovalResult(pkg *core.PackageInfo, err error) err
 		b.removalPrompt = changed.warning
 		return b.terminal.discardInput()
 	}
-	b.notice = fmt.Sprintf("%s uninstalled", pkg.Name)
+	return b.finishRemoval(fmt.Sprintf("%s uninstalled", pkg.Name), err)
+}
+
+func (b *packageBrowser) finishRemoval(notice string, err error) error {
+	b.notice = notice
 	if err != nil {
 		b.notice = err.Error()
 	}
 	b.detail = nil
 	return b.reloadPackages()
+}
+
+func linkedBunLauncher(pkg *core.PackageInfo) *bunLauncher {
+	if !isInferredBunCommand(pkg) {
+		return nil
+	}
+	bin, global := bunLinkDirs()
+	validDirs := filepath.IsAbs(bin) && filepath.IsAbs(global)
+	if !validDirs {
+		return nil
+	}
+	path := filepath.Join(bin, pkg.Name)
+	registration := filepath.Join(global, "node_modules", pkg.Name)
+	if !pointsIntoBunRegistration(path, registration) {
+		return nil
+	}
+	return inspectBunLauncher(path)
+}
+
+func isInferredBunCommand(pkg *core.PackageInfo) bool {
+	hasMetadata := pkg.Version != "" || pkg.Path != ""
+	isInferred := pkg.Tool == core.ToolBun && !hasMetadata
+	if !isInferred {
+		return false
+	}
+	validName := validatePackageManagerName(pkg.Name) == nil
+	isCommand := filepath.Base(pkg.Name) == pkg.Name
+	return validName && isCommand
+}
+
+func inspectBunLauncher(path string) *bunLauncher {
+	info, err := safefs.Lstat(path)
+	if err != nil {
+		return nil
+	}
+	isSymlink := info.Mode()&os.ModeSymlink != 0
+	if !isSymlink {
+		return nil
+	}
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil
+	}
+	return &bunLauncher{path: path, target: target, info: info}
+}
+
+func bunLinkDirs() (bin, global string) {
+	defaultBin := bunGlobalBinDir()
+	bin = os.Getenv("BUN_INSTALL_BIN")
+	if bin == "" {
+		bin = defaultBin
+	}
+	global = os.Getenv("BUN_INSTALL_GLOBAL_DIR")
+	useDefault := global == "" && defaultBin != ""
+	if useDefault {
+		global = filepath.Join(filepath.Dir(defaultBin), "install", "global")
+	}
+	return bin, global
+}
+
+func pointsIntoBunRegistration(path, registration string) bool {
+	target, err := os.Readlink(path)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(path), target)
+	}
+	relative, err := filepath.Rel(registration, target)
+	isInside := relative != "." && filepath.IsLocal(relative)
+	isRegistrationTarget := err == nil && isInside
+	if !isRegistrationTarget {
+		return false
+	}
+	_, err = os.Readlink(registration)
+	return err == nil
+}
+
+func removeLinkedBunLauncher(pkg *core.PackageInfo, launcher *bunLauncher) error {
+	current := linkedBunLauncher(pkg)
+	if !launcher.matches(current) {
+		return changedInstallation(pkg)
+	}
+	root, err := os.OpenRoot(filepath.Dir(launcher.path))
+	if err != nil {
+		return fmt.Errorf("open Bun bin directory: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(pkg.Name)
+	matches := err == nil && os.SameFile(launcher.info, info)
+	if !matches {
+		return changedInstallation(pkg)
+	}
+	if err := root.Remove(pkg.Name); err != nil {
+		return fmt.Errorf("remove Bun launcher %s: %w", launcher.path, err)
+	}
+	return nil
+}
+
+func (launcher *bunLauncher) matches(current *bunLauncher) bool {
+	if current == nil {
+		return false
+	}
+	samePath := current.path == launcher.path
+	sameTarget := current.target == launcher.target
+	return samePath && sameTarget
 }
 
 func (e *removalConfirmation) Error() string {
@@ -777,7 +974,8 @@ func (e *removalConfirmation) Error() string {
 }
 
 func (b *packageBrowser) reloadPackages() error {
-	packages, dependents, err := loadFilteredPackages(packageListOptions{})
+	options := packageListOptions{Directory: b.directory}
+	packages, dependents, err := loadFilteredPackages(options)
 	if err != nil {
 		return err
 	}
@@ -820,7 +1018,12 @@ func (b *packageBrowser) printScreen(packages []*core.PackageInfo) {
 
 func (b *packageBrowser) printList(out *dx.Out, packages []*core.PackageInfo, columns int) {
 	out.UILine()
-	out.UILine(out.UIStyle(dx.Highlight, dx.Truncate("DIU Packages", columns)))
+	title := "DIU Packages · All directories"
+	if b.directory != "" {
+		title = "DIU Packages"
+	}
+	out.UILine(out.UIStyle(dx.Highlight, dx.Truncate(title, columns)))
+	b.printDirectory(out, columns)
 	showAppliedSearch := b.search != "" && !b.isSearching
 	if showAppliedSearch {
 		label := out.UIStyle(dx.Muted, "Search:") + " " + b.search
@@ -830,6 +1033,14 @@ func (b *packageBrowser) printList(out *dx.Out, packages []*core.PackageInfo, co
 	if b.isSearching {
 		out.UILine(dx.Truncate("/ "+b.search, columns))
 	}
+}
+
+func (b *packageBrowser) printDirectory(out *dx.Out, columns int) {
+	if b.directory == "" {
+		return
+	}
+	label := out.UIStyle(dx.Muted, "Directory:") + " " + packageText(b.directory)
+	out.UILine(dx.Truncate(label, columns))
 }
 
 func (b *packageBrowser) printPackages(out *dx.Out, packages []*core.PackageInfo, columns int) {
@@ -859,7 +1070,7 @@ func (b *packageBrowser) packageRow(writer io.Writer, pkg *core.PackageInfo, ind
 	if selected {
 		values[0] = ">"
 	}
-	values[5] = packageDescription(pkg, widths[5], writer)
+	values[packageDescriptionColumn] = packageDescription(pkg, widths[packageDescriptionColumn], writer)
 	styled := styledPackageRow(writer, widths, values, pkg.UsageCount)
 	row := dx.Truncate(styled, tableWidth)
 	if selected {
@@ -935,10 +1146,22 @@ func uninstallDialogFits(lines []string, rows, columns int) bool {
 
 func (b *packageBrowser) uninstallDialogLines(columns int) []string {
 	question := b.removalPrompt
-	if question == "" {
-		question = fmt.Sprintf("Uninstall %s?", packageText(b.pendingUninstall.Name))
+	pkg := b.pendingUninstall
+	if packageInstallScope(pkg) == "Global" {
+		question = globalUninstallQuestion(pkg, question)
+	} else if question == "" {
+		question = fmt.Sprintf("Uninstall %s?", packageText(pkg.Name))
 	}
 	return uninstallDialogLines(question, columns)
+}
+
+func globalUninstallQuestion(pkg *core.PackageInfo, warning string) string {
+	question := fmt.Sprintf("Uninstall global %s (%s)?", packageText(pkg.Name), pkg.Tool)
+	if warning == "" {
+		return question
+	}
+	warningText := strings.TrimSuffix(warning, " Remove it anyway?")
+	return fmt.Sprintf("%s\n%s", question, warningText)
 }
 
 func (b *packageBrowser) drawDialog(lines []string, rows, columns int) {
@@ -954,10 +1177,15 @@ func (b *packageBrowser) drawDialog(lines []string, rows, columns int) {
 }
 
 func uninstallDialogLines(question string, columns int) []string {
-	width := max(1, min(columns-4, max(14, dx.VisibleWidth(question))))
+	paragraphs := strings.Split(question, "\n")
+	width := 14
+	for _, paragraph := range paragraphs {
+		width = max(width, dx.VisibleWidth(paragraph))
+	}
+	width = max(1, min(columns-4, width))
 	border := "+" + strings.Repeat("-", width+2) + "+"
 	lines := []string{border}
-	for _, line := range wrapDialogText(question, width) {
+	for _, line := range wrapPackageDescription(question, width) {
 		lines = append(lines, "| "+dx.PadRight(line, width)+" |")
 	}
 	choiceRow := "| " + dx.PadRight("[y/N]", width) + " |"
@@ -991,8 +1219,8 @@ func writePackageTable(writer io.Writer, packages []*core.PackageInfo, offset in
 }
 
 func packageHeader(widths []int) string {
-	usesHeader := fmt.Sprintf("%*s", widths[2], "uses")
-	return dx.Row(widths, "", "package", usesHeader, "last used", "required by", "description")
+	usesHeader := fmt.Sprintf("%*s", widths[packageUsesColumn], packageUsesHeading)
+	return dx.Row(widths, "", "package", "scope", usesHeader, "last seen", "required by", "description")
 }
 
 func packageRows(packages []*core.PackageInfo, offset int, dependents map[string][]string, writer io.Writer) []string {
@@ -1001,7 +1229,7 @@ func packageRows(packages []*core.PackageInfo, offset int, dependents map[string
 	for index, pkg := range packages {
 		required := dependents[pkg.Tool+"/"+pkg.Name]
 		values := packageRowValues(pkg, offset+index+1, required)
-		values[5] = packageDescription(pkg, widths[5], writer)
+		values[packageDescriptionColumn] = packageDescription(pkg, widths[packageDescriptionColumn], writer)
 		row := styledPackageRow(writer, widths, values, pkg.UsageCount)
 		rows = append(rows, row)
 	}
@@ -1010,11 +1238,12 @@ func packageRows(packages []*core.PackageInfo, offset int, dependents map[string
 
 func packageColumnWidths(packages []*core.PackageInfo, offset int, dependents map[string][]string, columns, descriptionLimit int) []int {
 	lastSelection := strconv.Itoa(offset + len(packages))
-	widths := []int{max(3, len(lastSelection)), 7, 4, 10, 11, 11}
+	usesWidth := len(packageUsesHeading)
+	widths := []int{max(3, len(lastSelection)), 7, packageScopeWidth, usesWidth, 10, 11, 11}
 	extra := max(0, columns-reportColumns)
 	nameLimit := 18 + extra/4
 	dependentsLimit := 16 + extra/5
-	limits := []int{widths[0], nameLimit, 20, 10, dependentsLimit, descriptionLimit}
+	limits := []int{widths[0], nameLimit, packageScopeWidth, 20, 10, dependentsLimit, descriptionLimit}
 	for index, pkg := range packages {
 		required := dependents[pkg.Tool+"/"+pkg.Name]
 		values := packageRowValues(pkg, offset+index+1, required)
@@ -1031,40 +1260,70 @@ func growPackageWidths(widths, limits []int, values []string) {
 }
 
 func fitPackageWidths(widths []int, columns int) []int {
-	total := 10
+	total := (len(widths) - 1) * 2
 	for _, width := range widths {
 		total += width
 	}
 	excess := max(0, total-columns)
-	minimums := []int{3, 7, 4, 10, 11, 11}
-	for _, column := range []int{5, 4, 1} {
+	descriptionTarget := max(minimumDescriptionWidth, columns/3)
+	descriptionMinimum := min(widths[packageDescriptionColumn], descriptionTarget)
+	minimums := []int{3, 7, packageScopeWidth, len(packageUsesHeading), 10, 11, descriptionMinimum}
+	for _, column := range []int{packageDescriptionColumn, packageRequiredByColumn, packageNameColumn} {
 		available := widths[column] - minimums[column]
 		shrink := min(excess, available)
 		widths[column] -= shrink
 		excess -= shrink
 	}
+	descriptionFloor := min(widths[packageDescriptionColumn], minimumDescriptionWidth)
+	descriptionSlack := widths[packageDescriptionColumn] - descriptionFloor
+	widths[packageDescriptionColumn] -= min(excess, descriptionSlack)
 	return widths
 }
 
 func packageRowValues(pkg *core.PackageInfo, selection int, required []string) []string {
-	name := packageDisplayName(pkg)
+	name := packageRowName(pkg)
+	scope := packageText(packageInstallScope(pkg))
 	uses := strconv.Itoa(pkg.UsageCount)
-	last := formatLastUsed(pkg.LastUsed)
+	last := lastSeen(pkg.LastUsed)
 	requiredBy := packageNames(required)
-	description := packageDescriptionText(pkg)
+	description := packageText(pkg.Description)
 	if dx.HTTPURL(pkg.Homepage) != "" {
 		description += " " + packageProjectMarker
 	}
-	return []string{strconv.Itoa(selection), name, uses, last, requiredBy, description}
+	return []string{strconv.Itoa(selection), name, scope, uses, last, requiredBy, description}
+}
+
+func packageRowName(pkg *core.PackageInfo) string {
+	name := packageDisplayName(pkg)
+	hasExecutablePath := pkg.Tool == core.ToolExecutable && pkg.Path != ""
+	if !hasExecutablePath {
+		return name
+	}
+	location := executableRowLocation(pkg.Path)
+	return fmt.Sprintf("%s %s", name, location)
+}
+
+func executableRowLocation(path string) string {
+	directory := filepath.Dir(path)
+	slashDirectory := filepath.ToSlash(directory) + "/"
+	project, _, inNodeModules := strings.Cut(slashDirectory, "/node_modules/")
+	hasProject := inNodeModules && project != ""
+	if hasProject {
+		return packageText(filepath.Base(project))
+	}
+	if filepath.Base(directory) == "bin" {
+		directory = filepath.Dir(directory)
+	}
+	return packageText(displayLocalPath(directory))
 }
 
 func styledPackageRow(writer io.Writer, widths []int, values []string, usageCount int) string {
 	usageTone := packageUsageTone(usageCount)
-	tones := []dx.Tone{dx.Muted, dx.Accent, usageTone, dx.Muted, dx.Highlight, dx.White}
+	tones := []dx.Tone{dx.Muted, dx.Accent, dx.Muted, usageTone, dx.Muted, dx.Highlight, dx.White}
 	cells := make([]string, len(values))
 	for column, value := range values {
 		value = dx.Truncate(value, widths[column])
-		if column == 2 {
+		if column == packageUsesColumn {
 			value = fmt.Sprintf("%*s", widths[column], value)
 		} else {
 			value = dx.PadRight(value, widths[column])
@@ -1085,7 +1344,7 @@ func packageUsageTone(uses int) dx.Tone {
 }
 
 func packageDescription(pkg *core.PackageInfo, width int, writer io.Writer) string {
-	description := packageDescriptionText(pkg)
+	description := packageText(pkg.Description)
 	homepage := dx.HTTPURL(pkg.Homepage)
 	if homepage == "" {
 		return dx.Truncate(description, width)
@@ -1104,27 +1363,17 @@ func packageDisplayName(pkg *core.PackageInfo) string {
 	return packageText(pkg.Name)
 }
 
-func packageDescriptionText(pkg *core.PackageInfo) string {
-	hasExecutablePath := pkg.Tool == core.ToolExecutable && pkg.Path != ""
-	if hasExecutablePath {
-		return packageText(filepath.Dir(pkg.Path))
-	}
-	return packageText(pkg.Description)
-}
-
 func (b *packageBrowser) printPackageDetail(out *dx.Out, columns int) {
 	pkg := b.detail
 	users := b.dependents[pkg.Tool+"/"+pkg.Name]
 	lines := packageDetailLines(out, pkg, users)
-	rows, _ := b.terminal.dimensions()
-	available := rows - browserFooterRows
-	if b.notice != "" {
-		available--
-	}
+	available := b.detailHeight()
 	if len(lines) > available {
 		out.UILine(dx.Truncate("Resize terminal to see package details", columns))
 		return
 	}
+	description := packageDescriptionLines(out, pkg.Description, columns, available-len(lines))
+	lines = append(lines, description...)
 	if len(lines) < available {
 		out.UILine()
 	}
@@ -1133,19 +1382,93 @@ func (b *packageBrowser) printPackageDetail(out *dx.Out, columns int) {
 	}
 }
 
+func (b *packageBrowser) detailHeight() int {
+	rows, _ := b.terminal.dimensions()
+	if b.notice != "" {
+		rows--
+	}
+	return rows - browserFooterRows
+}
+
 func packageDetailLines(out *dx.Out, pkg *core.PackageInfo, users []string) []string {
+	uses := strconv.Itoa(pkg.UsageCount)
+	seen := lastSeen(pkg.LastUsed)
 	lines := []string{
 		out.UIStyle(dx.Accent, packageDisplayName(pkg)),
 		packageDetailField(out, "Tool:", pkg.Tool),
-		packageDetailField(out, "Used:", strconv.Itoa(pkg.UsageCount)),
-		packageDetailField(out, "Last:", formatLastUsed(pkg.LastUsed)),
-		packageDetailField(out, "Description:", pkg.Description),
+		packageDetailField(out, "Recorded uses:", uses),
+		packageDetailField(out, "Last seen:", seen),
 		packageDetailField(out, "Required by:", dependentText(users)),
 		packageDetailField(out, "Depends on:", requirementText(pkg.Dependencies)),
 	}
 	lines = appendPackageDetailField(lines, out, "Project:", dx.HTTPURL(pkg.Homepage))
 	lines = appendPackageDetailField(lines, out, "Version:", pkg.Version)
+	scope := packageInstallScope(pkg)
+	lines = appendPackageDetailField(lines, out, "Install scope:", scope)
 	return appendPackageDetailField(lines, out, "Path:", pkg.Path)
+}
+
+func packageDescriptionLines(out *dx.Out, text string, columns, available int) []string {
+	text = strings.TrimSpace(text)
+	canShowDescription := text != "" && available > 0
+	if !canShowDescription {
+		return nil
+	}
+	const label = "Description:"
+	indent := strings.Repeat(" ", len(label)+1)
+	width := max(1, columns-len(indent))
+	lines := wrapPackageDescription(text, width)
+	if len(lines) > available {
+		lines = lines[:available]
+		lines[available-1] = dx.Truncate(lines[available-1]+"…", width)
+	}
+	for index := 1; index < len(lines); index++ {
+		lines[index] = indent + lines[index]
+	}
+	lines[0] = out.UIStyle(dx.Muted, label) + " " + lines[0]
+	return lines
+}
+
+func wrapPackageDescription(text string, width int) []string {
+	var lines []string
+	for paragraph := range strings.SplitSeq(text, "\n") {
+		clean := packageText(paragraph)
+		if strings.TrimSpace(paragraph) == "" {
+			clean = ""
+		}
+		wrapped := wrapDescriptionLine(clean, width)
+		lines = append(lines, wrapped...)
+	}
+	return lines
+}
+
+func wrapDescriptionLine(text string, width int) []string {
+	var lines []string
+	line := ""
+	for _, word := range strings.Fields(text) {
+		next := strings.TrimSpace(line + " " + word)
+		if dx.VisibleWidth(next) <= width {
+			line = next
+			continue
+		}
+		if line != "" {
+			lines = append(lines, line)
+		}
+		chunks := wrapDialogText(word, width)
+		last := len(chunks) - 1
+		lines = append(lines, chunks[:last]...)
+		line = chunks[last]
+	}
+	return append(lines, line)
+}
+
+func packageInstallScope(pkg *core.PackageInfo) string {
+	hasInstallMetadata := pkg.Version != "" && pkg.Path != ""
+	isGlobalNodeInstall := nodeManager(pkg.Tool) && hasInstallMetadata
+	if isGlobalNodeInstall {
+		return "Global"
+	}
+	return ""
 }
 
 func appendPackageDetailField(lines []string, out *dx.Out, label, value string) []string {
@@ -1595,6 +1918,13 @@ const (
 	defaultListLimit             = 20
 	reportColumns                = 80
 	reportDescriptionWidth       = 36
+	minimumDescriptionWidth      = 16
+	packageUsesHeading           = "recorded"
+	packageScopeWidth            = len("Global")
+	packageNameColumn            = 1
+	packageUsesColumn            = 3
+	packageRequiredByColumn      = 5
+	packageDescriptionColumn     = 6
 	homebrewCommandName          = "brew"
 	noAutoremove                 = "HOMEBREW_NO_AUTOREMOVE=1"
 	npmCommandName               = "npm"
@@ -1624,6 +1954,13 @@ func formatLastUsed(lastUsed time.Time) string {
 		return "never"
 	}
 	return lastUsed.Format("2006-01-02")
+}
+
+func lastSeen(lastUsed time.Time) string {
+	if lastUsed.IsZero() {
+		return "No record"
+	}
+	return formatLastUsed(lastUsed)
 }
 
 func validatePackageManagerName(name string) error {

@@ -52,6 +52,7 @@ Then open a new zsh terminal or run 'exec zsh -l'.`,
 		Version: versionString,
 	}
 	rootCmd.Flags().BoolVar(&shouldShowStyleguide, "styleguide", defaultBoolFlagValue, "Show CLI style guide")
+	addPackageDirectoryFlag(rootCmd)
 	return rootCmd
 }
 
@@ -243,6 +244,12 @@ func addManageFlags(manageCmd *command) {
 	manageCmd.Flags().StringVar(&manageUninstall, "uninstall", "", "Uninstall package non-interactively")
 	manageCmd.Flags().BoolVarP(&shouldManageAssumeYes, "yes", "y", defaultBoolFlagValue, "Skip confirmation only after a complete dependency check finds no users")
 	manageCmd.Flags().BoolVar(&shouldManageDryRun, "dry-run", defaultBoolFlagValue, "Print uninstall command without running it")
+	addPackageDirectoryFlag(manageCmd)
+}
+
+func addPackageDirectoryFlag(cmd *command) {
+	var shouldFocusDirectory bool
+	cmd.Flags().BoolVarP(&shouldFocusDirectory, "cwd", "c", defaultBoolFlagValue, "Show usage in the current directory and its subdirectories")
 }
 
 func newConfigCommand() *command {
@@ -355,9 +362,16 @@ func runRootCommand(cmd *command, args []string) error {
 }
 
 func runDefaultCommand(cmd *command, isInteractive bool) error {
+	directory, err := packageDirectory(cmd)
+	if err != nil {
+		return err
+	}
 	if isInteractive {
 		canUninstall := true
-		return runPackageBrowser(canUninstall)
+		return runPackageBrowser(canUninstall, directory)
+	}
+	if directory != "" {
+		return printManagedPackageList(managePackageOpts{}, directory)
 	}
 	cmd.PrintUsage()
 	return nil

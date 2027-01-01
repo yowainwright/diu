@@ -19,7 +19,7 @@ func TestCLIRecordsBackgroundLaunchAttempt(t *testing.T) {
 	result := submitCLIBackgroundLaunch(t, f)
 	assertCLIExit(t, result, 0)
 	records := waitCLIRecords(t, f, 1)
-	assertCLIRecordedLaunchAttempt(t, records[0])
+	assertCLIRecordedLaunchAttempt(t, records[0], f.home)
 	assertCLIRecordedPackageUse(t, f)
 }
 
@@ -478,7 +478,13 @@ func TestCLIZshRejectsNonCommandMatches(t *testing.T) {
 	f := unmappedCLIFixture(t)
 	f.setup(t)
 	command, input, output, stderr := startCLIZsh(t, f)
-	negative := "echo pnpm just unlisted-tool\n: > unlisted-tool\ncommand -v pnpm\nbuiltin pnpm\ndiu --version\nmissing-diu-fixture-command || true\n"
+	negative := `echo pnpm just unlisted-tool
+: > unlisted-tool
+command -v pnpm
+builtin pnpm
+diu --version
+missing-diu-fixture-command || true
+`
 	writeZshInput(t, input, negative)
 	writeZshInput(t, input, filepath.Join(f.bin, "unlisted-tool")+" --version\nprint -r -- DIU_EXTERNAL_$?\n")
 	waitCLIZshOutput(t, output, "DIU_EXTERNAL_0")
@@ -659,14 +665,17 @@ func waitCLIRecords(t *testing.T, f *cliFixture, count int) []core.ExecutionReco
 	return records
 }
 
-func assertCLIRecordedLaunchAttempt(t *testing.T, record core.ExecutionRecord) {
+func assertCLIRecordedLaunchAttempt(t *testing.T, record core.ExecutionRecord, directory string) {
 	t.Helper()
 	assertCLIRecordedLaunchIdentity(t, record, core.ToolNPM, "prettier")
 	hasTiming := record.Duration != 0 || record.ExitCode != 0
-	hasContext := record.WorkingDir != "" || len(record.Args) != 0
-	hasExecutionDetails := hasTiming || hasContext
+	hasArgs := len(record.Args) != 0
+	hasExecutionDetails := hasTiming || hasArgs
 	if hasExecutionDetails {
 		t.Fatalf("launch attempt included execution details: %#v", record)
+	}
+	if record.WorkingDir != directory {
+		t.Fatalf("launch directory = %q, want %q", record.WorkingDir, directory)
 	}
 	assertCLIRecordedExecutable(t, record, "prettier")
 }

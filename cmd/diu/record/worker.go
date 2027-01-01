@@ -2,10 +2,12 @@ package record
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -22,11 +24,62 @@ func runRecorderWorker(config *core.Config, _ *os.File, _ int) error {
 	if err != nil {
 		return err
 	}
+	payload = payloadWithDirectory(payload)
 	if sendRecorderPayload(config.Daemon.SocketPath, payload) == nil {
 		return nil
 	}
 	input := bytes.NewReader(payload)
 	return recordFallbackExecution(config, input)
+}
+
+func payloadWithDirectory(payload []byte) []byte {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return payload
+	}
+	if !setPayloadDirectory(fields) {
+		return payload
+	}
+	updated, err := json.Marshal(fields)
+	fits := err == nil && len(updated) <= core.MaxRecorderPayloadBytes
+	if fits {
+		return updated
+	}
+	return payload
+}
+
+func setPayloadDirectory(fields map[string]json.RawMessage) bool {
+	var record core.ExecutionRecord
+	if err := json.Unmarshal(fields["kind"], &record.Kind); err != nil {
+		return false
+	}
+	if directory, exists := fields["working_dir"]; exists {
+		if err := json.Unmarshal(directory, &record.WorkingDir); err != nil {
+			return false
+		}
+	}
+	if !setLaunchDirectory(&record) {
+		return false
+	}
+	directory, _ := json.Marshal(record.WorkingDir)
+	fields["working_dir"] = directory
+	return true
+}
+
+func setLaunchDirectory(record *core.ExecutionRecord) bool {
+	needsDirectory := record.Kind == core.ExecutionKindLaunchAttempt && record.WorkingDir == ""
+	if !needsDirectory {
+		return false
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
+	}
+	record.WorkingDir = dir
+	return true
 }
 
 func recorderDeadline() (func(), error) {
@@ -57,7 +110,8 @@ func sendRecorderPayload(socket string, payload []byte) error {
 		return err
 	}
 	defer func() { _ = connection.Close() }()
-	if err := connection.SetWriteDeadline(time.Now().Add(core.RecorderTimeout)); err != nil {
+	deadline := time.Now().Add(core.RecorderTimeout)
+	if err := connection.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
 	return writeRecorderPayload(connection, payload)

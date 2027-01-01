@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/yowainwright/diu/internal/core"
 	"github.com/yowainwright/diu/internal/dx"
@@ -121,11 +122,9 @@ func printExecutionsCSV(executions []*core.ExecutionRecord) error {
 func executionCSVRow(exec *core.ExecutionRecord) []string {
 	duration := ""
 	exitCode := ""
-	workingDir := ""
 	if exec.Kind != core.ExecutionKindLaunchAttempt {
 		duration = fmt.Sprintf("%d", exec.Duration.Milliseconds())
 		exitCode = fmt.Sprintf("%d", exec.ExitCode)
-		workingDir = exec.WorkingDir
 	}
 	return []string{
 		exec.Tool,
@@ -133,7 +132,7 @@ func executionCSVRow(exec *core.ExecutionRecord) []string {
 		exec.Timestamp.Format(time.RFC3339),
 		duration,
 		exitCode,
-		workingDir,
+		exec.WorkingDir,
 	}
 }
 
@@ -174,17 +173,16 @@ func printExecutionPackages(out *dx.Out, exec *core.ExecutionRecord) {
 }
 
 func printExecutionLocation(out *dx.Out, exec *core.ExecutionRecord) {
-	isLaunchAttempt := exec.Kind == core.ExecutionKindLaunchAttempt
-	if isLaunchAttempt {
+	if exec.WorkingDir == "" {
 		return
 	}
-	hasWorkingDir := exec.WorkingDir != ""
-	if !hasWorkingDir {
-		return
+	location := displayLocalPath(exec.WorkingDir)
+	if strings.ContainsFunc(location, unicode.IsControl) {
+		location = fmt.Sprintf("%q", location)
 	}
 	out.Printf("  %s %s\n",
 		out.StyleData(dx.Muted, "Location:"),
-		displayLocalPath(exec.WorkingDir),
+		location,
 	)
 }
 

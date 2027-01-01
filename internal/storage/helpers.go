@@ -308,6 +308,34 @@ func packageToolForRecord(record core.ExecutionRecord) string {
 	return record.Tool
 }
 
+func executionInDirectory(record core.ExecutionRecord, directory string) bool {
+	if !filepath.IsAbs(record.WorkingDir) {
+		return false
+	}
+	relative, err := filepath.Rel(directory, record.WorkingDir)
+	matches := err == nil && filepath.IsLocal(relative)
+	return matches
+}
+
+func (j *JSONStorage) addScopedPackageUsage(usage map[string]map[string]core.PackageInfo, record core.ExecutionRecord) {
+	countsAsUse := j.shouldUpdateInventory(record) && !removesPackages(record)
+	hasPackages := len(record.PackagesAffected) > 0
+	shouldCount := countsAsUse && hasPackages
+	if !shouldCount {
+		return
+	}
+	tool := packageToolForRecord(record)
+	packages := usage[tool]
+	if packages == nil {
+		packages = make(map[string]core.PackageInfo)
+		usage[tool] = packages
+	}
+	for _, name := range record.PackagesAffected {
+		pkg, exists := packages[name]
+		packages[name] = packageUsageForUpdate(pkg, exists, tool, name, record.Timestamp)
+	}
+}
+
 func (j *JSONStorage) updateExecutionStatistics(tool string) {
 	statistics := &j.data.Statistics
 	statistics.TotalExecutions++
@@ -1720,7 +1748,9 @@ func executionPackageMatches(record core.ExecutionRecord, pkg string) bool {
 	if pkg == "" {
 		return true
 	}
-	isExecutableLaunch := record.Tool == core.ToolExecutable && record.Kind == core.ExecutionKindLaunchAttempt
+	isExecutable := record.Tool == core.ToolExecutable
+	isLaunch := record.Kind == core.ExecutionKindLaunchAttempt
+	isExecutableLaunch := isExecutable && isLaunch
 	matchesCommand := isExecutableLaunch && record.Command == pkg
 	if matchesCommand {
 		return true
