@@ -843,24 +843,68 @@ func TestPackageBrowserRefusesReplacedBunLauncher(t *testing.T) {
 	assertFileContents(t, launcher, "fixture\n")
 }
 
+func TestPackageBrowserKeepsUnselectedBunLauncher(t *testing.T) {
+	config, launcher, _ := setupBunLauncherFixture(t)
+	watched := executableFixtureDir(t, "logsdx")
+	bin := filepath.Dir(launcher)
+	config.Monitoring.Filesystem.WatchPaths = map[string][]string{core.ToolBun: {watched}}
+	t.Setenv("PATH", strings.Join([]string{watched, bin}, string(os.PathListSeparator)))
+	scanBunLauncherInventory(t, config)
+
+	_ = runPackageBrowserForTest(t, "uyq", allowRemoval)
+	assertFileContents(t, launcher, "fixture\n")
+	t.Setenv("PATH", bin)
+	_ = runPackageBrowserForTest(t, "uyq", allowRemoval)
+	assertFileContents(t, launcher, "fixture\n")
+	assertFileContents(t, filepath.Join(watched, "logsdx"), "#!/bin/sh\nexit 0\n")
+}
+
 func bunLauncherFixture(t *testing.T) (*core.PackageInfo, string, string) {
 	t.Helper()
-	config := setupTestHomeConfig(t)
-	bin := t.TempDir()
-	globalDir := t.TempDir()
-	t.Setenv("BUN_INSTALL_BIN", bin)
-	t.Setenv("BUN_INSTALL_GLOBAL_DIR", globalDir)
-	script := filepath.Join(t.TempDir(), "cli.js")
-	if err := os.WriteFile(script, []byte("fixture\n"), core.OwnerExecutableMode); err != nil {
+	config, launcher, script := setupBunLauncherFixture(t)
+	scanBunLauncherInventory(t, config)
+	store := openTestStore(t, config)
+	defer closeTestStore(t, store)
+	pkg, err := store.GetPackage(core.ToolBun, "logsdx")
+	if err != nil {
 		t.Fatal(err)
 	}
+	return pkg, launcher, script
+}
+
+func scanBunLauncherInventory(t *testing.T, config *core.Config) {
+	t.Helper()
+	config.Monitoring.EnabledTools = []string{core.ToolBun}
+	if err := config.Save(); err != nil {
+		t.Fatal(err)
+	}
+	_ = captureStderr(t, func() {
+		activity := cliOutput().StartActivity("Scanning")
+		defer activity.Stop()
+		if _, err := scanInventory(config, activity); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func setupBunLauncherFixture(t *testing.T) (*core.Config, string, string) {
+	t.Helper()
+	config := setupTestHomeConfig(t)
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, core.OwnerDirectoryMode); err != nil {
+		t.Fatal(err)
+	}
+	globalDir := t.TempDir()
+	t.Setenv("BUN_INSTALL", root)
+	t.Setenv("BUN_INSTALL_BIN", bin)
+	t.Setenv("BUN_INSTALL_GLOBAL_DIR", globalDir)
+	t.Setenv("PATH", bin)
+	script := filepath.Join(t.TempDir(), "cli.js")
+	writeExecutableForTest(t, script, "fixture\n")
 	launcher := filepath.Join(bin, "logsdx")
 	linkBunLauncher(t, launcher, globalDir, script)
-	pkg := &core.PackageInfo{Tool: core.ToolBun, Name: "logsdx"}
-	store := openTestStore(t, config)
-	updateTestPackage(t, store, pkg)
-	closeTestStore(t, store)
-	return pkg, launcher, script
+	return config, launcher, script
 }
 
 func linkBunLauncher(t *testing.T, launcher, globalDir, script string) {

@@ -232,7 +232,8 @@ func (s *packageScanner) scanExecutables() {
 			continue
 		}
 		pkg := packageFromExecutable(target)
-		if nodeManager(pkg.Tool) {
+		usesUnknownNodePath := nodeManager(pkg.Tool) && pkg.Tool != core.ToolBun
+		if usesUnknownNodePath {
 			pkg.Path = ""
 		}
 		s.addPackage(pkg)
@@ -354,10 +355,12 @@ func shouldPreserveInstallDate(pkg, existing *core.PackageInfo) bool {
 }
 
 func mergePackageDetails(pkg, existing *core.PackageInfo) {
-	if pkg.Version == "" {
+	samePath := pkg.Path == existing.Path
+	shouldReuseVersion := pkg.Version == "" && (pkg.Tool != core.ToolBun || samePath)
+	if shouldReuseVersion {
 		pkg.Version = existing.Version
 	}
-	if pkg.Path != existing.Path {
+	if !samePath {
 		return
 	}
 	mergePackageMetadata(pkg, existing)

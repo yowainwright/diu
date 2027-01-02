@@ -872,6 +872,9 @@ func linkedBunLauncher(pkg *core.PackageInfo) *bunLauncher {
 		return nil
 	}
 	path := filepath.Join(bin, pkg.Name)
+	if path != pkg.Path {
+		return nil
+	}
 	registration := filepath.Join(global, "node_modules", pkg.Name)
 	if !pointsIntoBunRegistration(path, registration) {
 		return nil
@@ -880,8 +883,7 @@ func linkedBunLauncher(pkg *core.PackageInfo) *bunLauncher {
 }
 
 func isInferredBunCommand(pkg *core.PackageInfo) bool {
-	hasMetadata := pkg.Version != "" || pkg.Path != ""
-	isInferred := pkg.Tool == core.ToolBun && !hasMetadata
+	isInferred := pkg.Tool == core.ToolBun && pkg.Version == ""
 	if !isInferred {
 		return false
 	}
